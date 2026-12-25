@@ -1,0 +1,914 @@
+//! `ftlnav-pilot-core`: Pure-Rust, UI-agnostic client runtime for FTL Nav Pilot (ADR-0011 Route 4).
+
+pub mod engine;
+pub mod ffi;
+pub mod geoip;
+pub mod pairing;
+#[cfg(feature = "preview-server")]
+pub mod preview_server;
+pub mod profiles;
+pub mod storage;
+pub mod system_proxy;
+pub mod telemetry;
+
+use anyhow::{Context, Result, anyhow, bail, ensure};
+use engine::{EngineState, EngineStatus, MihomoEngine, ProxyNodeInfo};
+use ftlnav_spec::native_pairing::ReportOutcome;
+use pairing::{PairingNetworkOptions, PendingPairing, now_unix};
+use profiles::{ProfileEntry, ProfileKind};
+use serde::{Deserialize, Serialize};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
+use std::sync::Arc;
+use storage::PrivateStore;
+use system_proxy::{SystemProxyGuard, SystemProxyStatus};
+use telemetry::{LogEntry, TelemetryCollector, TelemetrySnapshot};
+use tokio::sync::Mutex;
+use uuid::Uuid;
+
+const SETTINGS_FILE: &str = "settings.json";
+const PROFILES_FILE: &str = "profiles.json";
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PilotSettings {
+    pub mixed_port: u16,
+    pub routing_mode: String, // "rule" | "global" | "direct"
+    pub system_proxy_auto: bool,
+    pub mihomo_binary_path: Option<String>,
+    pub skin: String,       // "command-deck" | "flight-hud" | "classic" | "minimal"
+    pub theme_mode: String, // "dark" | "light" | "oled"
+    pub language: String,   // "zh-CN" | "en"
+    pub delay_test_url: String,
+    pub poll_interval_ms: u64,
+}
+
+impl Default for PilotSettings {
+    fn default() -> Self {
+        Self {
+            mixed_port: 17890,
+            routing_mode: "rule".into(),
+            system_proxy_auto: false,
+            mihomo_binary_path: None,
+            skin: "command-deck".into(),
+            theme_mode: "dark".into(),
+            language: "zh-CN".into(),
+            delay_test_url: "https://www.gstatic.com/generate_204".into(),
+            poll_interval_ms: 1500,
+        }
+    }
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PilotOverview {
+    pub version: String,
+    pub license: String,
+    pub storage_backend: String,
+    pub data_dir: String,
+    pub engine: EngineStatus,
+    pub system_proxy: SystemProxyStatus,
+    pub settings: PilotSettings,
+    pub active_profile_id: Option<Uuid>,
+    pub profiles: Vec<ProfileEntry>,
+    pub pending_pairings: Vec<PendingPairingSummary>,
+    pub telemetry: TelemetrySnapshot,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct PendingPairingSummary {
+    pub pending_id: Uuid,
+    pub hub_id: Uuid,
+    pub hub_origin: String,
+    pub hub_key_fingerprint: String,
+    pub device_key_fingerprint: String,
+    pub comparison_code: String,
+    pub scope_count: usize,
+    pub expires_at: i64,
+}
+
+impl From<&PendingPairing> for PendingPairingSummary {
+    fn from(p: &PendingPairing) -> Self {
+        Self {
+            pending_id: p.pending_id,
+            hub_id: p.hub_id,
+            hub_origin: p.hub_origin.clone(),
+            hub_key_fingerprint: p.hub_key_fingerprint.clone(),
+            device_key_fingerprint: p.device_key_fingerprint.clone(),
+            comparison_code: p.comparison_code.clone(),
+            scope_count: p.scope.len(),
+            expires_at: p.expires_at,
+        }
+    }
+}
+
+struct CoreState {
+    store: PrivateStore,
+    settings: PilotSettings,
+    profiles: Vec<ProfileEntry>,
+    pending_pairings: BTreeMap<Uuid, PendingPairing>,
+    engine: MihomoEngine,
+    system_proxy: SystemProxyGuard,
+    telemetry: TelemetryCollector,
+}
+
+#[derive(Clone)]
+pub struct PilotCore {
+    inner: Arc<Mutex<CoreState>>,
+}
+
+impl PilotCore {
+    pub fn open(data_dir: Option<PathBuf>) -> Result<Self> {
+        let dir = data_dir.unwrap_or_else(PrivateStore::default_data_dir);
+        let store = PrivateStore::open(dir.clone())?;
+        let settings: PilotSettings = store.read_json(SETTINGS_FILE)?.unwrap_or_default();
+        let profiles: Vec<ProfileEntry> = store.read_json(PROFILES_FILE)?.unwrap_or_default();
+        let mihomo_bin = settings.mihomo_binary_path.as_deref().map(PathBuf::from);
+        let engine = MihomoEngine::new(dir.join("runtime"), mihomo_bin, settings.mixed_port);
+        let mut telemetry = TelemetryCollector::new();
+        telemetry.push_log(
+            now_unix(),
+            "info",
+            "pilot-core",
+            format!(
+                "Initialized FTL Nav Pilot v{} (storage={})",
+                env!("CARGO_PKG_VERSION"),
+                PrivateStore::protection_backend()
+            ),
+        );
+
+        Ok(Self {
+            inner: Arc::new(Mutex::new(CoreState {
+                store,
+                settings,
+                profiles,
+                pending_pairings: BTreeMap::new(),
+                engine,
+                system_proxy: SystemProxyGuard::new(),
+                telemetry,
+            })),
+        })
+    }
+
+    pub async fn overview(&self) -> PilotOverview {
+        let st = self.inner.lock().await;
+        let active_profile_id = st.profiles.iter().find(|p| p.active).map(|p| p.id);
+        PilotOverview {
+            version: env!("CARGO_PKG_VERSION").into(),
+            license: "GPL-3.0-only".into(),
+            storage_backend: PrivateStore::protection_backend().into(),
+            data_dir: st.store.root().to_string_lossy().into_owned(),
+            engine: st.engine.status(),
+            system_proxy: st.system_proxy.status(),
+            settings: st.settings.clone(),
+            active_profile_id,
+            profiles: st.profiles.clone(),
+            pending_pairings: st
+                .pending_pairings
+                .values()
+                .map(PendingPairingSummary::from)
+                .collect(),
+            telemetry: st.telemetry.snapshot(),
+        }
+    }
+
+    pub async fn logs(&self) -> Vec<LogEntry> {
+        self.inner.lock().await.telemetry.logs()
+    }
+
+    pub async fn clear_logs(&self) {
+        self.inner.lock().await.telemetry.clear_logs();
+    }
+
+    pub async fn update_settings(&self, next: PilotSettings) -> Result<PilotSettings> {
+        ensure!(
+            next.mixed_port >= 1024,
+            "mixed_port must be an unprivileged port >= 1024"
+        );
+        ensure!(
+            matches!(next.routing_mode.as_str(), "rule" | "global" | "direct"),
+            "routing_mode must be rule, global, or direct"
+        );
+        let mut st = self.inner.lock().await;
+        let mode_changed = st.settings.routing_mode != next.routing_mode;
+        st.settings = next.clone();
+        st.engine
+            .set_binary_path(next.mihomo_binary_path.as_deref().map(PathBuf::from));
+        st.engine.set_mixed_port(next.mixed_port);
+        st.store.write_json(SETTINGS_FILE, &st.settings)?;
+        if mode_changed && st.engine.status().state == EngineState::Running {
+            let _ = st.engine.set_mode(&next.routing_mode).await;
+        }
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "settings",
+            format!(
+                "Updated settings (mode={}, port={}, skin={})",
+                next.routing_mode, next.mixed_port, next.skin
+            ),
+        );
+        Ok(next)
+    }
+
+    pub async fn set_routing_mode(&self, mode: &str) -> Result<PilotSettings> {
+        let mut settings = self.inner.lock().await.settings.clone();
+        settings.routing_mode = mode.to_string();
+        self.update_settings(settings).await
+    }
+
+    // ---- Native Pairing v1 (009-A + 009-B) ----
+
+    pub async fn begin_native_pairing(
+        &self,
+        input: &str,
+        explicit_hub_verify_key: Option<&str>,
+        net_opts: PairingNetworkOptions,
+    ) -> Result<PendingPairingSummary> {
+        let store = self.inner.lock().await.store.clone();
+        let pending =
+            pairing::begin_pairing(&store, input, explicit_hub_verify_key, net_opts).await?;
+        let summary = PendingPairingSummary::from(&pending);
+        let mut st = self.inner.lock().await;
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "pairing",
+            format!(
+                "Started Native Pairing v1 with {} (code={}, hub_fp={})",
+                pending.hub_origin, pending.comparison_code, pending.hub_key_fingerprint
+            ),
+        );
+        st.pending_pairings.insert(pending.pending_id, pending);
+        Ok(summary)
+    }
+
+    pub async fn finish_native_pairing(
+        &self,
+        pending_id: Uuid,
+        label: Option<String>,
+    ) -> Result<ProfileEntry> {
+        let (store, pending) = {
+            let st = self.inner.lock().await;
+            let p = st
+                .pending_pairings
+                .get(&pending_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("unknown pending pairing {pending_id}"))?;
+            (st.store.clone(), p)
+        };
+
+        let mut record = pairing::finish_pairing(&store, &pending, label).await?;
+
+        // Immediately sync revision 1 so the paired profile has a verified Mihomo YAML ready!
+        let (bundle, session) = pairing::sync_paired_hub(&store, &record).await?;
+        let summary = profiles::inspect_mihomo_yaml(&bundle.yaml)?;
+        record.known_revision = bundle.revision.revision;
+        record.reapprove_at = Some(bundle.reapprove_at);
+        record.last_synced_at = Some(now_unix());
+        record.last_routing_mode = bundle.routing_mode.clone();
+        record.last_group_naming_preset = bundle.group_naming_preset.clone();
+        record.subscription_id = bundle.subscription_id;
+
+        let profile_id = record.profile_id;
+        let yaml_file = format!("profiles/{profile_id}.yaml");
+        store.write_atomic(&yaml_file, bundle.yaml.as_bytes())?;
+
+        // Report applied to Hub (best effort after local atomic write).
+        let _ = pairing::report_revision_outcome(
+            &store,
+            &record,
+            session.session_id,
+            bundle.revision.revision,
+            ReportOutcome::Applied,
+        )
+        .await;
+
+        let mut st = self.inner.lock().await;
+        st.pending_pairings.remove(&pending_id);
+        let make_active = st.profiles.is_empty();
+        let entry = ProfileEntry {
+            id: profile_id,
+            name: record.label.clone(),
+            kind: ProfileKind::PairedHub,
+            active: make_active,
+            created_at: now_unix(),
+            updated_at: now_unix(),
+            source_url_sealed: None,
+            paired_hub: Some(record),
+            routing_mode: bundle.routing_mode,
+            group_naming_preset: bundle.group_naming_preset,
+            proxy_count: summary.proxy_names.len(),
+            group_count: summary.group_names.len(),
+            revision: bundle.revision.revision,
+            logical_slot_selections: BTreeMap::new(),
+            yaml_file,
+        };
+        st.profiles.push(entry.clone());
+        st.store.write_json(PROFILES_FILE, &st.profiles)?;
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "pairing",
+            format!(
+                "Completed Native Pairing v1 for '{}' (rev #{}, {} proxies)",
+                entry.name, entry.revision, entry.proxy_count
+            ),
+        );
+        Ok(entry)
+    }
+
+    pub async fn cancel_pending_pairing(&self, pending_id: Uuid) {
+        self.inner.lock().await.pending_pairings.remove(&pending_id);
+    }
+
+    // ---- Standard Clash HTTPS / Local YAML / Direct URI Imports ----
+
+    pub async fn import_local_yaml(&self, name: String, yaml_text: String) -> Result<ProfileEntry> {
+        let clean_name = name.trim();
+        ensure!(!clean_name.is_empty(), "profile name is required");
+        let summary = profiles::inspect_mihomo_yaml(&yaml_text)?;
+        let id = Uuid::new_v4();
+        let yaml_file = format!("profiles/{id}.yaml");
+        let mut st = self.inner.lock().await;
+        st.store.write_atomic(&yaml_file, yaml_text.as_bytes())?;
+        let make_active = st.profiles.is_empty();
+        let entry = ProfileEntry {
+            id,
+            name: clean_name.to_string(),
+            kind: ProfileKind::LocalYaml,
+            active: make_active,
+            created_at: now_unix(),
+            updated_at: now_unix(),
+            source_url_sealed: None,
+            paired_hub: None,
+            routing_mode: None,
+            group_naming_preset: None,
+            proxy_count: summary.proxy_names.len(),
+            group_count: summary.group_names.len(),
+            revision: 1,
+            logical_slot_selections: BTreeMap::new(),
+            yaml_file,
+        };
+        st.profiles.push(entry.clone());
+        st.store.write_json(PROFILES_FILE, &st.profiles)?;
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "profiles",
+            format!(
+                "Imported local YAML profile '{}' ({} proxies)",
+                entry.name, entry.proxy_count
+            ),
+        );
+        Ok(entry)
+    }
+
+    pub async fn import_direct_uris(&self, name: String, uris: String) -> Result<ProfileEntry> {
+        let clean_name = name.trim();
+        ensure!(!clean_name.is_empty(), "profile name is required");
+        let yaml_text = profiles::parse_direct_uris_to_yaml(&uris, clean_name)?;
+        let summary = profiles::inspect_mihomo_yaml(&yaml_text)?;
+        let id = Uuid::new_v4();
+        let yaml_file = format!("profiles/{id}.yaml");
+        let mut st = self.inner.lock().await;
+        st.store.write_atomic(&yaml_file, yaml_text.as_bytes())?;
+        let make_active = st.profiles.is_empty();
+        let entry = ProfileEntry {
+            id,
+            name: clean_name.to_string(),
+            kind: ProfileKind::DirectUri,
+            active: make_active,
+            created_at: now_unix(),
+            updated_at: now_unix(),
+            source_url_sealed: None,
+            paired_hub: None,
+            routing_mode: None,
+            group_naming_preset: None,
+            proxy_count: summary.proxy_names.len(),
+            group_count: summary.group_names.len(),
+            revision: 1,
+            logical_slot_selections: BTreeMap::new(),
+            yaml_file,
+        };
+        st.profiles.push(entry.clone());
+        st.store.write_json(PROFILES_FILE, &st.profiles)?;
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "profiles",
+            format!(
+                "Imported direct URI profile '{}' ({} proxies)",
+                entry.name, entry.proxy_count
+            ),
+        );
+        Ok(entry)
+    }
+
+    pub async fn import_clash_subscription_url(
+        &self,
+        name: String,
+        url: String,
+        net_opts: PairingNetworkOptions,
+    ) -> Result<ProfileEntry> {
+        let clean_name = name.trim();
+        let clean_url = url.trim();
+        ensure!(!clean_name.is_empty(), "profile name is required");
+        ensure!(
+            clean_url.starts_with("https://") || clean_url.starts_with("http://127.0.0.1"),
+            "subscription URL must use HTTPS (or loopback for local test)"
+        );
+        let client = pairing::build_http_client(&net_opts)?;
+        let resp = client
+            .get(clean_url)
+            .header("User-Agent", "FTLNav-Pilot/0.1.0 clash-verge")
+            .send()
+            .await
+            .context("fetch Clash subscription URL")?;
+        if !resp.status().is_success() {
+            bail!("subscription URL returned HTTP {}", resp.status());
+        }
+        let routing_mode = resp
+            .headers()
+            .get("x-ftlnav-routing-mode")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let preset = resp
+            .headers()
+            .get("x-ftlnav-naming-preset")
+            .and_then(|v| v.to_str().ok())
+            .map(ToOwned::to_owned);
+        let yaml_text = resp.text().await?;
+        let summary = profiles::inspect_mihomo_yaml(&yaml_text)?;
+        let id = Uuid::new_v4();
+        let yaml_file = format!("profiles/{id}.yaml");
+        let url_file = format!("profiles/{id}.url.sealed");
+        let mut st = self.inner.lock().await;
+        st.store.write_atomic(&yaml_file, yaml_text.as_bytes())?;
+        st.store.write_sealed(&url_file, clean_url.as_bytes())?;
+        let make_active = st.profiles.is_empty();
+        let entry = ProfileEntry {
+            id,
+            name: clean_name.to_string(),
+            kind: ProfileKind::ClashSubscriptionUrl,
+            active: make_active,
+            created_at: now_unix(),
+            updated_at: now_unix(),
+            source_url_sealed: Some(url_file),
+            paired_hub: None,
+            routing_mode,
+            group_naming_preset: preset,
+            proxy_count: summary.proxy_names.len(),
+            group_count: summary.group_names.len(),
+            revision: 1,
+            logical_slot_selections: BTreeMap::new(),
+            yaml_file,
+        };
+        st.profiles.push(entry.clone());
+        st.store.write_json(PROFILES_FILE, &st.profiles)?;
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "profiles",
+            format!(
+                "Imported Clash HTTPS profile '{}' ({} proxies)",
+                entry.name, entry.proxy_count
+            ),
+        );
+        Ok(entry)
+    }
+
+    /// Refreshes a profile (Native Pairing v1 verified revision OR sealed Clash HTTPS URL),
+    /// atomically updates the YAML, and if it is the active running profile, hot-reloads Mihomo
+    /// while preserving all user logical slot selections!
+    pub async fn sync_profile(&self, profile_id: Uuid) -> Result<ProfileEntry> {
+        let (store, entry_snapshot) = {
+            let st = self.inner.lock().await;
+            let p = st
+                .profiles
+                .iter()
+                .find(|p| p.id == profile_id)
+                .cloned()
+                .ok_or_else(|| anyhow!("unknown profile {profile_id}"))?;
+            (st.store.clone(), p)
+        };
+
+        let (new_yaml, new_rev, new_mode, new_preset, new_reapprove, report_ctx) =
+            match entry_snapshot.kind {
+                ProfileKind::PairedHub => {
+                    let record = entry_snapshot
+                        .paired_hub
+                        .clone()
+                        .ok_or_else(|| anyhow!("missing paired Hub record"))?;
+                    let (bundle, session) = pairing::sync_paired_hub(&store, &record).await?;
+                    (
+                        bundle.yaml,
+                        bundle.revision.revision,
+                        bundle.routing_mode,
+                        bundle.group_naming_preset,
+                        Some(bundle.reapprove_at),
+                        Some((record, session.session_id)),
+                    )
+                }
+                ProfileKind::ClashSubscriptionUrl => {
+                    let url_file = entry_snapshot
+                        .source_url_sealed
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("missing sealed subscription URL"))?;
+                    let url_bytes = store
+                        .read_sealed(url_file)?
+                        .ok_or_else(|| anyhow!("could not unseal subscription URL"))?;
+                    let url = String::from_utf8(url_bytes)?;
+                    let client = pairing::build_http_client(&PairingNetworkOptions::default())?;
+                    let resp = client.get(&url).send().await?;
+                    if !resp.status().is_success() {
+                        bail!("subscription refresh failed: HTTP {}", resp.status());
+                    }
+                    let mode = resp
+                        .headers()
+                        .get("x-ftlnav-routing-mode")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let preset = resp
+                        .headers()
+                        .get("x-ftlnav-naming-preset")
+                        .and_then(|v| v.to_str().ok())
+                        .map(ToOwned::to_owned);
+                    let yaml = resp.text().await?;
+                    (yaml, entry_snapshot.revision + 1, mode, preset, None, None)
+                }
+                ProfileKind::LocalYaml | ProfileKind::DirectUri => {
+                    bail!("local YAML and direct URI profiles do not have a remote upstream");
+                }
+            };
+
+        let summary = profiles::inspect_mihomo_yaml(&new_yaml)?;
+        store.write_atomic(&entry_snapshot.yaml_file, new_yaml.as_bytes())?;
+
+        let (updated_entry, should_reload) = {
+            let mut st = self.inner.lock().await;
+            let is_running = st.engine.status().state == EngineState::Running;
+            let slot_selections = {
+                let p = st
+                    .profiles
+                    .iter_mut()
+                    .find(|p| p.id == profile_id)
+                    .ok_or_else(|| anyhow!("profile vanished"))?;
+                p.updated_at = now_unix();
+                p.revision = new_rev;
+                p.routing_mode = new_mode.clone();
+                p.group_naming_preset = new_preset.clone();
+                p.proxy_count = summary.proxy_names.len();
+                p.group_count = summary.group_names.len();
+                if let Some(hub) = p.paired_hub.as_mut() {
+                    hub.known_revision = new_rev;
+                    hub.last_synced_at = Some(now_unix());
+                    hub.last_routing_mode = new_mode;
+                    hub.last_group_naming_preset = new_preset;
+                    if let Some(ra) = new_reapprove {
+                        hub.reapprove_at = Some(ra);
+                    }
+                }
+                (p.clone(), p.active && is_running)
+            };
+            st.store.write_json(PROFILES_FILE, &st.profiles)?;
+            slot_selections
+        };
+
+        if should_reload {
+            self.reload_active_profile().await?;
+        }
+
+        if let Some((record, session_id)) = report_ctx {
+            let _ = pairing::report_revision_outcome(
+                &store,
+                &record,
+                session_id,
+                new_rev,
+                ReportOutcome::Applied,
+            )
+            .await;
+        }
+
+        Ok(updated_entry)
+    }
+
+    pub async fn activate_profile(&self, profile_id: Uuid) -> Result<ProfileEntry> {
+        let mut found = None;
+        let should_reload;
+        {
+            let mut st = self.inner.lock().await;
+            for p in &mut st.profiles {
+                if p.id == profile_id {
+                    p.active = true;
+                    found = Some(p.clone());
+                } else {
+                    p.active = false;
+                }
+            }
+            let entry = found
+                .clone()
+                .ok_or_else(|| anyhow!("unknown profile {profile_id}"))?;
+            st.store.write_json(PROFILES_FILE, &st.profiles)?;
+            should_reload = st.engine.status().state == EngineState::Running;
+            st.telemetry.push_log(
+                now_unix(),
+                "info",
+                "profiles",
+                format!("Activated profile '{}'", entry.name),
+            );
+        }
+        if should_reload {
+            self.reload_active_profile().await?;
+        }
+        Ok(found.unwrap())
+    }
+
+    pub async fn delete_profile(&self, profile_id: Uuid) -> Result<()> {
+        let mut st = self.inner.lock().await;
+        let idx = st
+            .profiles
+            .iter()
+            .position(|p| p.id == profile_id)
+            .ok_or_else(|| anyhow!("unknown profile {profile_id}"))?;
+        let removed = st.profiles.remove(idx);
+        let _ = std::fs::remove_file(st.store.root().join(&removed.yaml_file));
+        if let Some(url_file) = &removed.source_url_sealed {
+            let _ = std::fs::remove_file(st.store.root().join(url_file));
+        }
+        if removed.active
+            && let Some(first) = st.profiles.first_mut()
+        {
+            first.active = true;
+        }
+        st.store.write_json(PROFILES_FILE, &st.profiles)?;
+        Ok(())
+    }
+
+    // ---- Engine Lifecycle & Proxy Selection ----
+
+    pub async fn start_engine(&self) -> Result<EngineStatus> {
+        let (runtime_yaml, preserved, ctrl_port, ctrl_secret, auto_sys_proxy, mixed_port) = {
+            let st = self.inner.lock().await;
+            let active = st
+                .profiles
+                .iter()
+                .find(|p| p.active)
+                .or_else(|| st.profiles.first())
+                .ok_or_else(|| {
+                    anyhow!("no profile available; pair with a Hub or import a profile first")
+                })?;
+            let raw_yaml = std::fs::read_to_string(st.store.root().join(&active.yaml_file))
+                .context("read active profile YAML")?;
+            let ctrl_port = engine::pick_free_loopback_port()?;
+            let ctrl_secret = engine::generate_controller_secret()?;
+            let (rendered, preserved) = profiles::synthesize_runtime_yaml(
+                &raw_yaml,
+                st.settings.mixed_port,
+                ctrl_port,
+                &ctrl_secret,
+                &st.settings.routing_mode,
+                &active.logical_slot_selections,
+            )?;
+            (
+                rendered,
+                preserved,
+                ctrl_port,
+                ctrl_secret,
+                st.settings.system_proxy_auto,
+                st.settings.mixed_port,
+            )
+        };
+
+        let mut st = self.inner.lock().await;
+        let status = st
+            .engine
+            .start_with_yaml(&runtime_yaml, ctrl_port, ctrl_secret)
+            .await?;
+        for (group, target) in preserved {
+            let _ = st.engine.select_proxy(&group, &target).await;
+        }
+        if auto_sys_proxy {
+            let _ = st.system_proxy.enable(mixed_port);
+        }
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "engine",
+            format!(
+                "Mihomo sidecar running on 127.0.0.1:{} (controller={})",
+                status.mixed_port,
+                status.controller_addr.as_deref().unwrap_or("none")
+            ),
+        );
+        Ok(status)
+    }
+
+    pub async fn stop_engine(&self) -> Result<EngineStatus> {
+        let mut st = self.inner.lock().await;
+        st.engine.stop().await?;
+        let _ = st.system_proxy.disable_and_restore();
+        st.telemetry
+            .push_log(now_unix(), "info", "engine", "Mihomo sidecar stopped");
+        Ok(st.engine.status())
+    }
+
+    pub async fn reload_active_profile(&self) -> Result<()> {
+        let mut st = self.inner.lock().await;
+        if st.engine.status().state != EngineState::Running {
+            return Ok(());
+        }
+        let active = st
+            .profiles
+            .iter()
+            .find(|p| p.active)
+            .cloned()
+            .ok_or_else(|| anyhow!("no active profile"))?;
+        let raw_yaml = std::fs::read_to_string(st.store.root().join(&active.yaml_file))?;
+        let ctrl_addr = st
+            .engine
+            .status()
+            .controller_addr
+            .ok_or_else(|| anyhow!("controller address missing"))?;
+        let ctrl_port: u16 = ctrl_addr
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .ok_or_else(|| anyhow!("invalid controller port"))?;
+        let secret = {
+            // Re-read secret from existing runtime-config.yaml so controller keeps same token.
+            let prev = std::fs::read_to_string(st.store.root().join("runtime/runtime-config.yaml"))
+                .unwrap_or_default();
+            serde_yaml::from_str::<serde_yaml::Value>(&prev)
+                .ok()
+                .and_then(|v| {
+                    v.get("secret")
+                        .and_then(|s| s.as_str())
+                        .map(ToOwned::to_owned)
+                })
+                .unwrap_or_else(|| engine::generate_controller_secret().unwrap_or_default())
+        };
+        let (rendered, preserved) = profiles::synthesize_runtime_yaml(
+            &raw_yaml,
+            st.settings.mixed_port,
+            ctrl_port,
+            &secret,
+            &st.settings.routing_mode,
+            &active.logical_slot_selections,
+        )?;
+        st.engine.reload_yaml(&rendered).await?;
+        for (group, target) in preserved {
+            let _ = st.engine.select_proxy(&group, &target).await;
+        }
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "engine",
+            format!(
+                "Hot-reloaded profile '{}' (rev #{}) with preserved logical slots",
+                active.name, active.revision
+            ),
+        );
+        Ok(())
+    }
+
+    pub async fn set_system_proxy(&self, enabled: bool) -> Result<SystemProxyStatus> {
+        let mut st = self.inner.lock().await;
+        let port = st.settings.mixed_port;
+        let status = if enabled {
+            st.system_proxy.enable(port)?
+        } else {
+            st.system_proxy.disable_and_restore()?
+        };
+        Ok(status)
+    }
+
+    pub async fn list_proxies(&self) -> Result<Vec<ProxyNodeInfo>> {
+        let st = self.inner.lock().await;
+        if st.engine.status().state == EngineState::Running {
+            return st.engine.list_proxies().await;
+        }
+        // Offline/stopped preview: return parsed groups & proxies from active profile YAML!
+        if let Some(active) = st
+            .profiles
+            .iter()
+            .find(|p| p.active)
+            .or_else(|| st.profiles.first())
+            && let Ok(raw) = std::fs::read_to_string(st.store.root().join(&active.yaml_file))
+            && let Ok(doc) = serde_yaml::from_str::<serde_yaml::Value>(&raw)
+        {
+            let mut out = Vec::new();
+            if let Some(groups) = doc.get("proxy-groups").and_then(|v| v.as_sequence()) {
+                for g in groups {
+                    let Some(name) = g.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let ptype = g.get("type").and_then(|v| v.as_str()).unwrap_or("Selector");
+                    let all: Vec<String> = g
+                        .get("proxies")
+                        .and_then(|v| v.as_sequence())
+                        .map(|s| {
+                            s.iter()
+                                .filter_map(|x| x.as_str())
+                                .map(ToOwned::to_owned)
+                                .collect()
+                        })
+                        .unwrap_or_default();
+                    let slot = profiles::infer_logical_slot(name).map(ToOwned::to_owned);
+                    let now = slot
+                        .as_deref()
+                        .and_then(|s| active.logical_slot_selections.get(s))
+                        .cloned()
+                        .or_else(|| all.first().cloned());
+                    out.push(ProxyNodeInfo {
+                        name: name.to_string(),
+                        proxy_type: ptype.to_string(),
+                        now,
+                        all,
+                        alive: false,
+                        delay_ms: None,
+                        logical_slot: slot,
+                    });
+                }
+            }
+            if let Some(proxies) = doc.get("proxies").and_then(|v| v.as_sequence()) {
+                for p in proxies {
+                    let Some(name) = p.get("name").and_then(|v| v.as_str()) else {
+                        continue;
+                    };
+                    let ptype = p.get("type").and_then(|v| v.as_str()).unwrap_or("Proxy");
+                    out.push(ProxyNodeInfo {
+                        name: name.to_string(),
+                        proxy_type: ptype.to_string(),
+                        now: None,
+                        all: Vec::new(),
+                        alive: false,
+                        delay_ms: None,
+                        logical_slot: None,
+                    });
+                }
+            }
+            return Ok(out);
+        }
+        Ok(Vec::new())
+    }
+
+    pub async fn select_proxy(&self, group: String, target: String) -> Result<()> {
+        let mut st = self.inner.lock().await;
+        if st.engine.status().state == EngineState::Running {
+            st.engine.select_proxy(&group, &target).await?;
+        }
+        // Persist user's choice keyed by logical slot so it survives Hub hot-push preset changes!
+        if let Some(slot) = profiles::infer_logical_slot(&group)
+            && let Some(active) = st.profiles.iter_mut().find(|p| p.active)
+        {
+            active
+                .logical_slot_selections
+                .insert(slot.to_string(), target.clone());
+            st.store.write_json(PROFILES_FILE, &st.profiles)?;
+        }
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "routing",
+            format!("Selected '{target}' in group '{group}'"),
+        );
+        Ok(())
+    }
+
+    pub async fn test_proxy_delay(&self, proxy_name: String) -> Result<u32> {
+        let st = self.inner.lock().await;
+        let url = st.settings.delay_test_url.clone();
+        st.engine.test_delay(&proxy_name, &url, 5000).await
+    }
+
+    pub async fn poll_telemetry_once(&self) -> Result<TelemetrySnapshot> {
+        let mut st = self.inner.lock().await;
+        if st.engine.status().state == EngineState::Running
+            && let Ok(conns) = st.engine.fetch_connections().await
+        {
+            st.telemetry.ingest_mihomo_snapshot(now_unix(), conns);
+        }
+        Ok(st.telemetry.snapshot())
+    }
+
+    pub async fn close_all_connections(&self) -> Result<()> {
+        let st = self.inner.lock().await;
+        if st.engine.status().state == EngineState::Running {
+            st.engine.close_all_connections().await?;
+        }
+        Ok(())
+    }
+
+    pub async fn close_connection(&self, id: String) -> Result<()> {
+        let st = self.inner.lock().await;
+        if st.engine.status().state == EngineState::Running {
+            st.engine.close_connection(&id).await?;
+        }
+        Ok(())
+    }
+
+    /// Injects an external MihomoConnectionsResponse (used for deterministic testing & preview).
+    pub async fn ingest_snapshot_for_test(&self, snap: engine::MihomoConnectionsResponse) {
+        let mut st = self.inner.lock().await;
+        st.telemetry.ingest_mihomo_snapshot(now_unix(), snap);
+    }
+}

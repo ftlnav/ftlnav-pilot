@@ -1,0 +1,282 @@
+/* FTL Nav Pilot Desktop styling layered cleanly over @dashboard-collections/framework */
+
+html,
+body,
+#root {
+  margin: 0;
+  padding: 0;
+  min-height: 100vh;
+  width: 100%;
+  background: var(--dc-canvas);
+  color: var(--dc-ink);
+  font-family: var(--dc-font-sans, system-ui, -apple-system, 'Segoe UI', sans-serif);
+}
+
+.pilot-page {
+  display: grid;
+  gap: 14px;
+  width: 100%;
+  min-width: 0;
+}
+
+.pilot-header-bar {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.pilot-brand {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-weight: 700;
+  letter-spacing: 0.02em;
+}
+
+.pilot-brand-badge {
+  font-size: 0.7rem;
+  font-weight: 600;
+  padding: 2px 7px;
+  border-radius: 999px;
+  border: 1px solid var(--dc-border);
+  background: var(--dc-surface-2, var(--dc-surface));
+  color: var(--dc-accent);
+}
+
+.pilot-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(210px, 1fr));
+  gap: 12px;
+}
+
+.pilot-two-col {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(340px, 1fr));
+  gap: 14px;
+  align-items: stretch;
+}
+
+.pilot-panel {
+  background: var(--dc-surface);
+  border: 1px solid var(--dc-border);
+  border-radius: var(--dc-radius-lg, 12px);
+  padding: 14px 16px;
+  display: grid;
+  gap: 12px;
+  min-width: 0;
+  align-content: start;
+}
+
+.pilot-panel-header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.pilot-panel-title {
+  margin: 0;
+  font-size: 0.96rem;
+  font-weight: 650;
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+
+.pilot-actions {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 8px;
+}
+
+.pilot-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 7px 12px;
+  min-height: 34px;
+  border-radius: var(--dc-radius-md, 8px);
+  border: 1px solid var(--dc-border);
+  background: var(--dc-surface-2, var(--dc-surface));
+  color: var(--dc-ink);
+  font-size: 0.84rem;
+  font-weight: 550;
+  cursor: pointer;
+  transition: border-color 140ms ease, background 140ms ease, transform 120ms ease;
+}
+
+.pilot-btn:hover:not(:disabled) {
+  border-color: var(--dc-accent);
+}
+
+.pilot-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+.pilot-btn.primary {
+  background: var(--dc-accent);
+  border-color: var(--dc-accent);
+  color: #ffffff;
+}
+
+.pilot-btn.danger {
+  border-color: var(--dc-danger, #ef4444);
+  color: var(--dc-danger, #ef4444);
+}
+
+.pilot-btn.small {
+  padding: 4px 9px;
+  min-height: 28px;
+  font-size: 0.78rem;
+}
+
+.pilot-segmented {
+  display: inline-flex;
+  border: 1px solid var(--dc-border);
+  border-radius: var(--dc-radius-md, 8px);
+  overflow: hidden;
+  background: var(--dc-canvas);
+}
+
+.pilot-segmented button {
+  border: 0;
+  background: transparent;
+  color: var(--dc-ink-muted, var(--dc-muted));
+  padding: 6px 12px;
+  font-size: 0.82rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.pilot-segmented button[data-active='true'] {
+  background: var(--dc-accent);
+  color: #ffffff;
+}
+
+.pilot-proxy-grid {
+  display: grid;
+  grid-template-columns: repeat(auto-fill, minmax(195px, 1fr));
+  gap: 9px;
+}
+
+.pilot-proxy-card {
+  border: 1px solid var(--dc-border);
+  border-radius: 10px;
+  padding: 10px 12px;
+  background: var(--dc-canvas);
+  display: grid;
+  gap: 6px;
+  text-align: left;
+  cursor: pointer;
+  color: var(--dc-ink);
+  transition: border-color 140ms ease, box-shadow 140ms ease;
+}
+
+.pilot-proxy-card[data-selected='true'] {
+  border-color: var(--dc-accent);
+  box-shadow: 0 0 0 1px var(--dc-accent);
+}
+
+.pilot-proxy-card:hover {
+  border-color: var(--dc-accent);
+}
+
+.pilot-form {
+  display: grid;
+  gap: 10px;
+}
+
+.pilot-field {
+  display: grid;
+  gap: 5px;
+  font-size: 0.82rem;
+}
+
+.pilot-field input,
+.pilot-field textarea,
+.pilot-field select {
+  width: 100%;
+  box-sizing: border-box;
+  padding: 8px 10px;
+  border-radius: 8px;
+  border: 1px solid var(--dc-border);
+  background: var(--dc-canvas);
+  color: var(--dc-ink);
+  font-family: inherit;
+  font-size: 0.84rem;
+}
+
+.pilot-field textarea {
+  font-family: var(--dc-font-mono, ui-monospace, monospace);
+  min-height: 84px;
+  resize: vertical;
+}
+
+.pilot-code-callout {
+  border: 1px solid var(--dc-accent);
+  border-radius: 10px;
+  padding: 14px;
+  background: color-mix(in srgb, var(--dc-accent) 10%, var(--dc-surface));
+  display: grid;
+  gap: 8px;
+}
+
+.pilot-compare-code {
+  font-family: var(--dc-font-mono, ui-monospace, monospace);
+  font-size: 1.9rem;
+  font-weight: 800;
+  letter-spacing: 0.24em;
+  color: var(--dc-accent);
+}
+
+.pilot-banner {
+  padding: 9px 12px;
+  border-radius: 8px;
+  border: 1px solid var(--dc-border);
+  font-size: 0.83rem;
+}
+
+.pilot-banner.error {
+  border-color: var(--dc-danger, #ef4444);
+  background: color-mix(in srgb, #ef4444 12%, var(--dc-surface));
+}
+
+.pilot-banner.info {
+  border-color: var(--dc-accent);
+  background: color-mix(in srgb, var(--dc-accent) 10%, var(--dc-surface));
+}
+
+.pilot-log-list {
+  display: grid;
+  gap: 4px;
+  max-height: 440px;
+  overflow-y: auto;
+  font-family: var(--dc-font-mono, ui-monospace, monospace);
+  font-size: 0.78rem;
+  background: var(--dc-canvas);
+  border: 1px solid var(--dc-border);
+  border-radius: 8px;
+  padding: 10px;
+}
+
+.pilot-log-row {
+  display: grid;
+  grid-template-columns: 74px 56px 90px 1fr;
+  gap: 8px;
+  align-items: baseline;
+}
+
+@media (max-width: 640px) {
+  .pilot-two-col {
+    grid-template-columns: 1fr;
+  }
+  .pilot-log-row {
+    grid-template-columns: 64px 1fr;
+  }
+}

@@ -1,0 +1,280 @@
+#![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
+
+use ftlnav_pilot_core::engine::{EngineStatus, ProxyNodeInfo};
+use ftlnav_pilot_core::pairing::PairingNetworkOptions;
+use ftlnav_pilot_core::profiles::ProfileEntry;
+use ftlnav_pilot_core::system_proxy::SystemProxyStatus;
+use ftlnav_pilot_core::telemetry::LogEntry;
+use ftlnav_pilot_core::{PendingPairingSummary, PilotCore, PilotOverview, PilotSettings};
+use tauri::menu::{Menu, MenuItem};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, State};
+use uuid::Uuid;
+
+fn err_str(e: impl std::fmt::Display) -> String {
+    e.to_string()
+}
+
+#[tauri::command]
+async fn pilot_overview(core: State<'_, PilotCore>) -> Result<PilotOverview, String> {
+    let _ = core.poll_telemetry_once().await;
+    Ok(core.overview().await)
+}
+
+#[tauri::command]
+async fn pilot_logs(core: State<'_, PilotCore>) -> Result<Vec<LogEntry>, String> {
+    Ok(core.logs().await)
+}
+
+#[tauri::command]
+async fn pilot_clear_logs(core: State<'_, PilotCore>) -> Result<(), String> {
+    core.clear_logs().await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn pilot_update_settings(
+    core: State<'_, PilotCore>,
+    settings: PilotSettings,
+) -> Result<PilotSettings, String> {
+    core.update_settings(settings).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_set_routing_mode(
+    core: State<'_, PilotCore>,
+    mode: String,
+) -> Result<PilotSettings, String> {
+    core.set_routing_mode(&mode).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_start_engine(core: State<'_, PilotCore>) -> Result<EngineStatus, String> {
+    core.start_engine().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_stop_engine(core: State<'_, PilotCore>) -> Result<EngineStatus, String> {
+    core.stop_engine().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_set_system_proxy(
+    core: State<'_, PilotCore>,
+    enabled: bool,
+) -> Result<SystemProxyStatus, String> {
+    core.set_system_proxy(enabled).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_list_proxies(core: State<'_, PilotCore>) -> Result<Vec<ProxyNodeInfo>, String> {
+    core.list_proxies().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_select_proxy(
+    core: State<'_, PilotCore>,
+    group: String,
+    target: String,
+) -> Result<(), String> {
+    core.select_proxy(group, target).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_test_delay(core: State<'_, PilotCore>, proxy_name: String) -> Result<u32, String> {
+    core.test_proxy_delay(proxy_name).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_close_all_connections(core: State<'_, PilotCore>) -> Result<(), String> {
+    core.close_all_connections().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_close_connection(core: State<'_, PilotCore>, id: String) -> Result<(), String> {
+    core.close_connection(id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_pair_begin(
+    core: State<'_, PilotCore>,
+    input: String,
+    hub_verify_key: Option<String>,
+) -> Result<PendingPairingSummary, String> {
+    core.begin_native_pairing(
+        &input,
+        hub_verify_key.as_deref(),
+        PairingNetworkOptions::default(),
+    )
+    .await
+    .map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_pair_finish(
+    core: State<'_, PilotCore>,
+    pending_id: String,
+    label: Option<String>,
+) -> Result<ProfileEntry, String> {
+    let id = Uuid::parse_str(&pending_id).map_err(|e| e.to_string())?;
+    core.finish_native_pairing(id, label).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_pair_cancel(core: State<'_, PilotCore>, pending_id: String) -> Result<(), String> {
+    let id = Uuid::parse_str(&pending_id).map_err(|e| e.to_string())?;
+    core.cancel_pending_pairing(id).await;
+    Ok(())
+}
+
+#[tauri::command]
+async fn pilot_import_yaml(
+    core: State<'_, PilotCore>,
+    name: String,
+    yaml: String,
+) -> Result<ProfileEntry, String> {
+    core.import_local_yaml(name, yaml).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_import_uris(
+    core: State<'_, PilotCore>,
+    name: String,
+    uris: String,
+) -> Result<ProfileEntry, String> {
+    core.import_direct_uris(name, uris).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_import_url(
+    core: State<'_, PilotCore>,
+    name: String,
+    url: String,
+) -> Result<ProfileEntry, String> {
+    core.import_clash_subscription_url(name, url, PairingNetworkOptions::default())
+        .await
+        .map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_activate_profile(
+    core: State<'_, PilotCore>,
+    profile_id: String,
+) -> Result<ProfileEntry, String> {
+    let id = Uuid::parse_str(&profile_id).map_err(|e| e.to_string())?;
+    core.activate_profile(id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_sync_profile(
+    core: State<'_, PilotCore>,
+    profile_id: String,
+) -> Result<ProfileEntry, String> {
+    let id = Uuid::parse_str(&profile_id).map_err(|e| e.to_string())?;
+    core.sync_profile(id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_delete_profile(
+    core: State<'_, PilotCore>,
+    profile_id: String,
+) -> Result<(), String> {
+    let id = Uuid::parse_str(&profile_id).map_err(|e| e.to_string())?;
+    core.delete_profile(id).await.map_err(err_str)
+}
+
+fn show_main(app: &AppHandle) {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.unminimize();
+        let _ = window.set_focus();
+    }
+}
+
+fn main() {
+    let core = PilotCore::open(None).expect("open FTL Nav Pilot core");
+    let poller = core.clone();
+    let shutdown_core = core.clone();
+
+    tauri::Builder::default()
+        .manage(core)
+        .invoke_handler(tauri::generate_handler![
+            pilot_overview,
+            pilot_logs,
+            pilot_clear_logs,
+            pilot_update_settings,
+            pilot_set_routing_mode,
+            pilot_start_engine,
+            pilot_stop_engine,
+            pilot_set_system_proxy,
+            pilot_list_proxies,
+            pilot_select_proxy,
+            pilot_test_delay,
+            pilot_close_all_connections,
+            pilot_close_connection,
+            pilot_pair_begin,
+            pilot_pair_finish,
+            pilot_pair_cancel,
+            pilot_import_yaml,
+            pilot_import_uris,
+            pilot_import_url,
+            pilot_activate_profile,
+            pilot_sync_profile,
+            pilot_delete_profile,
+        ])
+        .setup(move |app| {
+            tauri::async_runtime::spawn(async move {
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(1500));
+                loop {
+                    tick.tick().await;
+                    let _ = poller.poll_telemetry_once().await;
+                }
+            });
+
+            let show = MenuItem::with_id(app, "show", "Show FTL Nav Pilot", true, None::<&str>)?;
+            let hide = MenuItem::with_id(app, "hide", "Hide Window", true, None::<&str>)?;
+            let quit = MenuItem::with_id(app, "quit", "Quit & Disconnect", true, None::<&str>)?;
+            let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
+            let quit_core = shutdown_core.clone();
+            let tray = TrayIconBuilder::with_id("pilot-tray")
+                .tooltip("FTL Nav Pilot")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(move |app, event| match event.id.as_ref() {
+                    "show" => show_main(app),
+                    "hide" => {
+                        if let Some(w) = app.get_webview_window("main") {
+                            let _ = w.hide();
+                        }
+                    }
+                    "quit" => {
+                        let c = quit_core.clone();
+                        tauri::async_runtime::block_on(async move {
+                            let _ = c.stop_engine().await;
+                        });
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if matches!(
+                        event,
+                        TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        }
+                    ) {
+                        show_main(tray.app_handle());
+                    }
+                });
+            if let Some(icon) = app.default_window_icon() {
+                tray.icon(icon.clone()).build(app)?;
+            } else {
+                tray.build(app)?;
+            }
+            Ok(())
+        })
+        .run(tauri::generate_context!())
+        .expect("FTL Nav Pilot desktop launch failed");
+}
