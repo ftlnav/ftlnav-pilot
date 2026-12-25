@@ -57,11 +57,7 @@ pub fn lookup_host_or_ip(host: &str, ip: Option<&str>) -> Option<GeoPoint> {
     if lower.is_empty() {
         return None;
     }
-    if lower.contains("lax")
-        || lower.contains("bay-94")
-        || lower.contains("los-angeles")
-        || lower.contains("novix")
-    {
+    if lower.contains("lax") || lower.contains("bay-94") || lower.contains("los-angeles") {
         return Some(GeoPoint {
             id: "us-lax".into(),
             label: "Los Angeles, US".into(),
@@ -73,8 +69,7 @@ pub fn lookup_host_or_ip(host: &str, ip: Option<&str>) -> Option<GeoPoint> {
             source: "offline_geo_catalog".into(),
         });
     }
-    if lower.contains("lisa")
-        || lower.contains("pad-327")
+    if lower.contains("pad-327")
         || lower.contains("san-jose")
         || lower.contains("sjc")
         || lower.contains("google")

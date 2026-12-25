@@ -121,6 +121,7 @@ impl PrivateStore {
         match env.scheme.as_str() {
             #[cfg(windows)]
             "windows-dpapi-v1" => dpapi_unprotect(&raw),
+            #[cfg(not(windows))]
             "unix-0600-v1" => Ok(raw),
             other => Err(anyhow!("unsupported sealed storage scheme: {other}")),
         }
