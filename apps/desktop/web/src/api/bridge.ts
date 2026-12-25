@@ -7,6 +7,8 @@ export interface EngineStatus {
   binary_path: string | null
   version: string | null
   mixed_port: number
+  allow_lan: boolean
+  uptime_secs: number
   controller_addr: string | null
   pid: number | null
   last_error: string | null
@@ -18,10 +20,51 @@ export interface SystemProxyStatus {
   active_endpoint: string | null
 }
 
+export interface ServiceProbeTarget {
+  id: string
+  name: string
+  url: string
+}
+
+export interface ServiceProbeResult {
+  id: string
+  name: string
+  url: string
+  ok: boolean
+  latency_ms: number | null
+  status_code: number | null
+  error: string | null
+  checked_at: number
+}
+
+export interface ExitIpInfo {
+  ip: string | null
+  country_code: string | null
+  country: string | null
+  city: string | null
+  org: string | null
+  asn_type: string | null
+  quality: string | null
+  mode: 'proxy' | 'direct' | string
+  checked_at: number
+  error: string | null
+}
+
+export interface MemorySplit {
+  app_bytes: number
+  core_bytes: number
+  total_bytes: number
+}
+
 export interface PilotSettings {
   mixed_port: number
   routing_mode: 'rule' | 'global' | 'direct'
   system_proxy_auto: boolean
+  allow_lan: boolean
+  tun_enabled: boolean
+  dns_capture: boolean
+  exit_ip_mode: 'proxy' | 'direct'
+  service_probe_targets: ServiceProbeTarget[]
   mihomo_binary_path: string | null
   skin: 'command-deck' | 'flight-hud' | 'classic' | 'minimal'
   theme_mode: 'dark' | 'light' | 'oled'
@@ -60,6 +103,7 @@ export interface ProfileEntry {
   group_naming_preset: string | null
   proxy_count: number
   group_count: number
+  rule_count: number
   revision: number
   logical_slot_selections: Record<string, string>
 }
@@ -101,8 +145,18 @@ export interface ConnectionRecord {
   upload_bytes: number
   download_bytes: number
   started_at: string
+  duration_secs: number
   active: boolean
   geo: GeoPoint | null
+}
+
+export interface DnsQueryRecord {
+  id: string
+  ts: number
+  domain: string
+  qtype: string
+  answer: string
+  source: string
 }
 
 export interface RateSample {
@@ -126,9 +180,15 @@ export interface GeoMapArc {
 export interface TelemetrySnapshot {
   upload_bps: number
   download_bps: number
+  peak_upload_bps: number
+  peak_download_bps: number
   upload_total_bytes: number
   download_total_bytes: number
   active_connections: number
+  tcp_connections: number
+  udp_connections: number
+  total_requests: number
+  dns_queries_total: number
   totals: {
     proxy_connections: number
     direct_connections: number
@@ -138,6 +198,8 @@ export interface TelemetrySnapshot {
   }
   series: RateSample[]
   connections: ConnectionRecord[]
+  recent_requests: ConnectionRecord[]
+  dns_queries: DnsQueryRecord[]
   geo_map: {
     client_origin: GeoPoint
     nodes: GeoPoint[]
@@ -150,6 +212,11 @@ export interface PilotOverview {
   license: string
   storage_backend: string
   data_dir: string
+  lan_ip: string | null
+  tun_admin_available: boolean
+  memory: MemorySplit
+  exit_ip: ExitIpInfo | null
+  service_probes: ServiceProbeResult[]
   engine: EngineStatus
   system_proxy: SystemProxyStatus
   settings: PilotSettings
@@ -235,6 +302,46 @@ export const pilotApi = {
       body: JSON.stringify({ mode }),
     })
   },
+  async setAllowLan(enabled: boolean): Promise<PilotSettings> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<PilotSettings>('pilot_set_allow_lan', { enabled })
+    return httpJson<PilotSettings>('/api/allow-lan', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    })
+  },
+  async setTun(enabled: boolean): Promise<PilotSettings> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<PilotSettings>('pilot_set_tun', { enabled })
+    return httpJson<PilotSettings>('/api/tun', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    })
+  },
+  async setDnsCapture(enabled: boolean): Promise<PilotSettings> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<PilotSettings>('pilot_set_dns_capture', { enabled })
+    return httpJson<PilotSettings>('/api/dns-capture', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    })
+  },
+  async refreshExitIp(mode?: 'proxy' | 'direct'): Promise<ExitIpInfo> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<ExitIpInfo>('pilot_refresh_exit_ip', { mode: mode ?? null })
+    return httpJson<ExitIpInfo>('/api/exit-ip/refresh', {
+      method: 'POST',
+      body: JSON.stringify({ mode: mode ?? null }),
+    })
+  },
+  async refreshProbes(): Promise<ServiceProbeResult[]> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<ServiceProbeResult[]>('pilot_refresh_probes')
+    return httpJson<ServiceProbeResult[]>('/api/probes/refresh', {
+      method: 'POST',
+      body: '{}',
+    })
+  },
   async startEngine(): Promise<EngineStatus> {
     const invoke = getTauriInvoke()
     if (invoke) return invoke<EngineStatus>('pilot_start_engine')
@@ -277,6 +384,14 @@ export const pilotApi = {
       body: JSON.stringify({ proxy_name: proxyName }),
     })
     return res.delay_ms
+  },
+  async batchTestDelays(groupName: string): Promise<Record<string, number | null>> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<Record<string, number | null>>('pilot_batch_test_delays', { groupName })
+    return httpJson<Record<string, number | null>>('/api/proxies/batch-delay', {
+      method: 'POST',
+      body: JSON.stringify({ group_name: groupName }),
+    })
   },
   async closeAllConnections(): Promise<void> {
     const invoke = getTauriInvoke()

@@ -42,6 +42,8 @@ pub struct ProfileEntry {
     #[serde(default)]
     pub group_count: usize,
     #[serde(default)]
+    pub rule_count: usize,
+    #[serde(default)]
     pub revision: u64,
     /// User's chosen proxy per logical slot (`proxy`, `final`, `gfw`, `cn`, `fallback`).
     /// Survives Hub hot-push naming preset changes!
@@ -122,6 +124,7 @@ pub fn resolve_preserved_target(
 pub struct ParsedYamlSummary {
     pub proxy_names: Vec<String>,
     pub group_names: Vec<String>,
+    pub rule_count: usize,
     pub slot_to_group: BTreeMap<String, String>,
 }
 
@@ -159,6 +162,16 @@ pub fn inspect_mihomo_yaml(yaml_text: &str) -> Result<ParsedYamlSummary> {
         }
     }
 
+    let rules_len = map
+        .get(YamlValue::String("rules".into()))
+        .and_then(YamlValue::as_sequence)
+        .map_or(0, Vec::len);
+    let providers_len = map
+        .get(YamlValue::String("rule-providers".into()))
+        .and_then(YamlValue::as_mapping)
+        .map_or(0, Mapping::len);
+    let rule_count = rules_len + providers_len;
+
     ensure!(
         !proxy_names.is_empty() || !group_names.is_empty(),
         "YAML must define at least one proxy or proxy-group"
@@ -167,18 +180,20 @@ pub fn inspect_mihomo_yaml(yaml_text: &str) -> Result<ParsedYamlSummary> {
     Ok(ParsedYamlSummary {
         proxy_names,
         group_names,
+        rule_count,
         slot_to_group,
     })
 }
 
-/// Synthesizes a safe, loopback-only Mihomo runtime configuration YAML from a profile YAML:
-/// - Injects `mixed-port`, `allow-lan: false`, `bind-address: 127.0.0.1`
-/// - Injects `external-controller: 127.0.0.1:<ctrl_port>` and CSPRNG `secret`
+/// Synthesizes a safe Mihomo runtime configuration YAML from a profile YAML:
+/// - Injects `mixed-port`, `allow-lan`, `bind-address` (`*` when `allow_lan`, else `127.0.0.1`)
+/// - Always keeps `external-controller: 127.0.0.1:<ctrl_port>` strictly loopback + CSPRNG `secret`
 /// - Computes which `(group_name, chosen_target)` selections should be re-applied immediately
 ///   after reload so user choices survive Hub hot-push preset renames!
 pub fn synthesize_runtime_yaml(
     profile_yaml: &str,
     mixed_port: u16,
+    allow_lan: bool,
     controller_port: u16,
     controller_secret: &str,
     routing_mode: &str,
@@ -195,11 +210,11 @@ pub fn synthesize_runtime_yaml(
     );
     map.insert(
         YamlValue::String("allow-lan".into()),
-        YamlValue::Bool(false),
+        YamlValue::Bool(allow_lan),
     );
     map.insert(
         YamlValue::String("bind-address".into()),
-        YamlValue::String("127.0.0.1".into()),
+        YamlValue::String(if allow_lan { "*" } else { "127.0.0.1" }.into()),
     );
     let mihomo_mode = match routing_mode {
         "global" => "global",
@@ -478,9 +493,16 @@ rules:
   - "MATCH,🌌 航线总控 (Navicomputer)"
 "#;
 
-        let (rendered, preserved) =
-            synthesize_runtime_yaml(star_wars_yaml, 17890, 19090, "secret123", "rule", &saved)
-                .unwrap();
+        let (rendered, preserved) = synthesize_runtime_yaml(
+            star_wars_yaml,
+            17890,
+            false,
+            19090,
+            "secret123",
+            "rule",
+            &saved,
+        )
+        .unwrap();
 
         assert!(rendered.contains("mixed-port: 17890"));
         assert!(rendered.contains("external-controller: 127.0.0.1:19090"));

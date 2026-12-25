@@ -1,11 +1,13 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use ftlnav_pilot_core::engine::{EngineStatus, ProxyNodeInfo};
+use ftlnav_pilot_core::network::{ExitIpInfo, ServiceProbeResult};
 use ftlnav_pilot_core::pairing::PairingNetworkOptions;
 use ftlnav_pilot_core::profiles::ProfileEntry;
 use ftlnav_pilot_core::system_proxy::SystemProxyStatus;
 use ftlnav_pilot_core::telemetry::LogEntry;
 use ftlnav_pilot_core::{PendingPairingSummary, PilotCore, PilotOverview, PilotSettings};
+use std::collections::BTreeMap;
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State};
@@ -46,6 +48,52 @@ async fn pilot_set_routing_mode(
     mode: String,
 ) -> Result<PilotSettings, String> {
     core.set_routing_mode(&mode).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_set_allow_lan(
+    core: State<'_, PilotCore>,
+    enabled: bool,
+) -> Result<PilotSettings, String> {
+    core.set_allow_lan(enabled).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_set_tun(core: State<'_, PilotCore>, enabled: bool) -> Result<PilotSettings, String> {
+    core.set_tun(enabled).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_set_dns_capture(
+    core: State<'_, PilotCore>,
+    enabled: bool,
+) -> Result<PilotSettings, String> {
+    core.set_dns_capture(enabled).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_refresh_exit_ip(
+    core: State<'_, PilotCore>,
+    mode: Option<String>,
+) -> Result<ExitIpInfo, String> {
+    core.refresh_exit_ip(mode).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_refresh_probes(
+    core: State<'_, PilotCore>,
+) -> Result<Vec<ServiceProbeResult>, String> {
+    core.refresh_service_probes().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_batch_test_delays(
+    core: State<'_, PilotCore>,
+    group_name: String,
+) -> Result<BTreeMap<String, Option<u32>>, String> {
+    core.batch_test_group_delays(group_name)
+        .await
+        .map_err(err_str)
 }
 
 #[tauri::command]
@@ -221,6 +269,12 @@ fn main() {
             pilot_clear_logs,
             pilot_update_settings,
             pilot_set_routing_mode,
+            pilot_set_allow_lan,
+            pilot_set_tun,
+            pilot_set_dns_capture,
+            pilot_refresh_exit_ip,
+            pilot_refresh_probes,
+            pilot_batch_test_delays,
             pilot_start_engine,
             pilot_stop_engine,
             pilot_set_system_proxy,
@@ -241,7 +295,7 @@ fn main() {
         ])
         .setup(move |app| {
             tauri::async_runtime::spawn(async move {
-                let mut tick = tokio::time::interval(std::time::Duration::from_millis(1500));
+                let mut tick = tokio::time::interval(std::time::Duration::from_millis(1000));
                 loop {
                     tick.tick().await;
                     let _ = poller.poll_telemetry_once().await;

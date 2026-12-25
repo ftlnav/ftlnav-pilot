@@ -3,6 +3,7 @@
 pub mod engine;
 pub mod ffi;
 pub mod geoip;
+pub mod network;
 pub mod pairing;
 #[cfg(feature = "preview-server")]
 pub mod preview_server;
@@ -14,6 +15,7 @@ pub mod telemetry;
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use engine::{EngineState, EngineStatus, MihomoEngine, ProxyNodeInfo};
 use ftlnav_spec::native_pairing::ReportOutcome;
+use network::{ExitIpInfo, MemorySplit, ServiceProbeResult, ServiceProbeTarget};
 use pairing::{PairingNetworkOptions, PendingPairing, now_unix};
 use profiles::{ProfileEntry, ProfileKind};
 use serde::{Deserialize, Serialize};
@@ -29,11 +31,25 @@ use uuid::Uuid;
 const SETTINGS_FILE: &str = "settings.json";
 const PROFILES_FILE: &str = "profiles.json";
 
+fn default_exit_ip_mode() -> String {
+    "proxy".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PilotSettings {
     pub mixed_port: u16,
     pub routing_mode: String, // "rule" | "global" | "direct"
     pub system_proxy_auto: bool,
+    #[serde(default)]
+    pub allow_lan: bool,
+    #[serde(default)]
+    pub tun_enabled: bool,
+    #[serde(default)]
+    pub dns_capture: bool,
+    #[serde(default = "default_exit_ip_mode")]
+    pub exit_ip_mode: String, // "proxy" | "direct"
+    #[serde(default)]
+    pub service_probe_targets: Vec<ServiceProbeTarget>,
     pub mihomo_binary_path: Option<String>,
     pub skin: String,       // "command-deck" | "flight-hud" | "classic" | "minimal"
     pub theme_mode: String, // "dark" | "light" | "oled"
@@ -48,12 +64,17 @@ impl Default for PilotSettings {
             mixed_port: 17890,
             routing_mode: "rule".into(),
             system_proxy_auto: false,
+            allow_lan: false,
+            tun_enabled: false,
+            dns_capture: false,
+            exit_ip_mode: "proxy".into(),
+            service_probe_targets: Vec::new(),
             mihomo_binary_path: None,
             skin: "command-deck".into(),
             theme_mode: "dark".into(),
             language: "zh-CN".into(),
             delay_test_url: "https://www.gstatic.com/generate_204".into(),
-            poll_interval_ms: 1500,
+            poll_interval_ms: 1000,
         }
     }
 }
@@ -64,6 +85,11 @@ pub struct PilotOverview {
     pub license: String,
     pub storage_backend: String,
     pub data_dir: String,
+    pub lan_ip: Option<String>,
+    pub tun_admin_available: bool,
+    pub memory: MemorySplit,
+    pub exit_ip: Option<ExitIpInfo>,
+    pub service_probes: Vec<ServiceProbeResult>,
     pub engine: EngineStatus,
     pub system_proxy: SystemProxyStatus,
     pub settings: PilotSettings,
@@ -108,6 +134,11 @@ struct CoreState {
     engine: MihomoEngine,
     system_proxy: SystemProxyGuard,
     telemetry: TelemetryCollector,
+    lan_ip: Option<String>,
+    tun_admin_available: bool,
+    last_core_memory_bytes: u64,
+    exit_ip: Option<ExitIpInfo>,
+    service_probes: Vec<ServiceProbeResult>,
 }
 
 #[derive(Clone)]
@@ -120,18 +151,32 @@ impl PilotCore {
         let dir = data_dir.unwrap_or_else(PrivateStore::default_data_dir);
         let store = PrivateStore::open(dir.clone())?;
         let settings: PilotSettings = store.read_json(SETTINGS_FILE)?.unwrap_or_default();
-        let profiles: Vec<ProfileEntry> = store.read_json(PROFILES_FILE)?.unwrap_or_default();
+        let mut profiles: Vec<ProfileEntry> = store.read_json(PROFILES_FILE)?.unwrap_or_default();
+        // Backfill rule_count on profiles saved prior to 0.1.0-alpha.2
+        for p in &mut profiles {
+            if p.rule_count == 0
+                && let Ok(raw) = std::fs::read_to_string(store.root().join(&p.yaml_file))
+                && let Ok(summary) = profiles::inspect_mihomo_yaml(&raw)
+            {
+                p.rule_count = summary.rule_count;
+            }
+        }
         let mihomo_bin = settings.mihomo_binary_path.as_deref().map(PathBuf::from);
-        let engine = MihomoEngine::new(dir.join("runtime"), mihomo_bin, settings.mixed_port);
+        let mut engine = MihomoEngine::new(dir.join("runtime"), mihomo_bin, settings.mixed_port);
+        engine.set_allow_lan_flag(settings.allow_lan);
+        let lan_ip = network::detect_lan_ipv4();
+        let tun_admin_available = network::is_process_elevated();
         let mut telemetry = TelemetryCollector::new();
         telemetry.push_log(
             now_unix(),
             "info",
             "pilot-core",
             format!(
-                "Initialized FTL Nav Pilot v{} (storage={})",
+                "Initialized FTL Nav Pilot v{} (storage={}, lan_ip={}, tun_admin={})",
                 env!("CARGO_PKG_VERSION"),
-                PrivateStore::protection_backend()
+                PrivateStore::protection_backend(),
+                lan_ip.as_deref().unwrap_or("none"),
+                tun_admin_available
             ),
         );
 
@@ -144,6 +189,11 @@ impl PilotCore {
                 engine,
                 system_proxy: SystemProxyGuard::new(),
                 telemetry,
+                lan_ip,
+                tun_admin_available,
+                last_core_memory_bytes: 0,
+                exit_ip: None,
+                service_probes: Vec::new(),
             })),
         })
     }
@@ -151,11 +201,30 @@ impl PilotCore {
     pub async fn overview(&self) -> PilotOverview {
         let st = self.inner.lock().await;
         let active_profile_id = st.profiles.iter().find(|p| p.active).map(|p| p.id);
+        let app_bytes = network::read_app_memory_bytes();
+        let eng_status = st.engine.status();
+        let core_bytes = if eng_status.state == EngineState::Running {
+            eng_status
+                .pid
+                .and_then(network::read_process_memory_bytes)
+                .unwrap_or(st.last_core_memory_bytes)
+        } else {
+            0
+        };
         PilotOverview {
             version: env!("CARGO_PKG_VERSION").into(),
             license: "GPL-3.0-only".into(),
             storage_backend: PrivateStore::protection_backend().into(),
             data_dir: st.store.root().to_string_lossy().into_owned(),
+            lan_ip: st.lan_ip.clone().or_else(network::detect_lan_ipv4),
+            tun_admin_available: st.tun_admin_available,
+            memory: MemorySplit {
+                app_bytes,
+                core_bytes,
+                total_bytes: app_bytes.saturating_add(core_bytes),
+            },
+            exit_ip: st.exit_ip.clone(),
+            service_probes: st.service_probes.clone(),
             engine: st.engine.status(),
             system_proxy: st.system_proxy.status(),
             settings: st.settings.clone(),
@@ -189,21 +258,26 @@ impl PilotCore {
         );
         let mut st = self.inner.lock().await;
         let mode_changed = st.settings.routing_mode != next.routing_mode;
+        let lan_changed = st.settings.allow_lan != next.allow_lan;
         st.settings = next.clone();
         st.engine
             .set_binary_path(next.mihomo_binary_path.as_deref().map(PathBuf::from));
         st.engine.set_mixed_port(next.mixed_port);
+        st.engine.set_allow_lan_flag(next.allow_lan);
         st.store.write_json(SETTINGS_FILE, &st.settings)?;
         if mode_changed && st.engine.status().state == EngineState::Running {
             let _ = st.engine.set_mode(&next.routing_mode).await;
+        }
+        if lan_changed && st.engine.status().state == EngineState::Running {
+            let _ = st.engine.set_allow_lan(next.allow_lan).await;
         }
         st.telemetry.push_log(
             now_unix(),
             "info",
             "settings",
             format!(
-                "Updated settings (mode={}, port={}, skin={})",
-                next.routing_mode, next.mixed_port, next.skin
+                "Updated settings (mode={}, port={}, allow_lan={}, skin={})",
+                next.routing_mode, next.mixed_port, next.allow_lan, next.skin
             ),
         );
         Ok(next)
@@ -213,6 +287,115 @@ impl PilotCore {
         let mut settings = self.inner.lock().await.settings.clone();
         settings.routing_mode = mode.to_string();
         self.update_settings(settings).await
+    }
+
+    pub async fn set_allow_lan(&self, allow_lan: bool) -> Result<PilotSettings> {
+        let mut settings = self.inner.lock().await.settings.clone();
+        settings.allow_lan = allow_lan;
+        self.update_settings(settings).await
+    }
+
+    pub async fn set_tun(&self, enabled: bool) -> Result<PilotSettings> {
+        let elevated = self.inner.lock().await.tun_admin_available;
+        if enabled && !elevated {
+            bail!(
+                "虚拟网卡 TUN 需要管理员权限（将在 009-E 中提供提权助手）/ TUN requires administrator privileges (009-E)"
+            );
+        }
+        let mut settings = self.inner.lock().await.settings.clone();
+        settings.tun_enabled = enabled;
+        self.update_settings(settings).await
+    }
+
+    pub async fn set_dns_capture(&self, enabled: bool) -> Result<PilotSettings> {
+        let mut settings = self.inner.lock().await.settings.clone();
+        settings.dns_capture = enabled;
+        self.update_settings(settings).await
+    }
+
+    pub async fn refresh_exit_ip(&self, mode_override: Option<String>) -> Result<ExitIpInfo> {
+        let (proxy_port, mode) = {
+            let mut st = self.inner.lock().await;
+            let mode = mode_override
+                .filter(|m| m == "proxy" || m == "direct")
+                .unwrap_or_else(|| st.settings.exit_ip_mode.clone());
+            if st.settings.exit_ip_mode != mode {
+                st.settings.exit_ip_mode = mode.clone();
+                let _ = st.store.write_json(SETTINGS_FILE, &st.settings);
+            }
+            let running = st.engine.status().state == EngineState::Running;
+            let port = if mode == "proxy" && running {
+                Some(st.settings.mixed_port)
+            } else {
+                None
+            };
+            (port, mode)
+        };
+
+        let info = network::probe_exit_ip(proxy_port, &mode).await;
+        let mut st = self.inner.lock().await;
+        st.exit_ip = Some(info.clone());
+        Ok(info)
+    }
+
+    pub async fn refresh_service_probes(&self) -> Result<Vec<ServiceProbeResult>> {
+        let (proxy_port, targets) = {
+            let st = self.inner.lock().await;
+            let running = st.engine.status().state == EngineState::Running;
+            let port = if running {
+                Some(st.settings.mixed_port)
+            } else {
+                None
+            };
+            let targets = if !st.settings.service_probe_targets.is_empty() {
+                st.settings.service_probe_targets.clone()
+            } else {
+                let paired_origin = st
+                    .profiles
+                    .iter()
+                    .find(|p| p.active)
+                    .or_else(|| st.profiles.first())
+                    .and_then(|p| p.paired_hub.as_ref())
+                    .map(|h| h.hub_origin.as_str());
+                network::default_service_probes(paired_origin)
+            };
+            (port, targets)
+        };
+
+        let results = network::probe_services(proxy_port, &targets).await;
+        let mut st = self.inner.lock().await;
+        st.service_probes = results.clone();
+        Ok(results)
+    }
+
+    pub async fn batch_test_group_delays(
+        &self,
+        group_name: String,
+    ) -> Result<BTreeMap<String, Option<u32>>> {
+        let (targets, test_url) = {
+            let st = self.inner.lock().await;
+            let proxies = st.engine.list_proxies().await?;
+            let group = proxies
+                .into_iter()
+                .find(|p| p.name == group_name)
+                .ok_or_else(|| anyhow!("unknown proxy group '{group_name}'"))?;
+            let candidates: Vec<String> = group
+                .all
+                .into_iter()
+                .filter(|n| !n.eq_ignore_ascii_case("DIRECT") && !n.eq_ignore_ascii_case("REJECT"))
+                .collect();
+            (candidates, st.settings.delay_test_url.clone())
+        };
+
+        let mut results = BTreeMap::new();
+        for name in targets {
+            let res = {
+                let st = self.inner.lock().await;
+                st.engine.test_delay(&name, &test_url, 4000).await.ok()
+            };
+            results.insert(name, res);
+        }
+        Ok(results)
     }
 
     // ---- Native Pairing v1 (009-A + 009-B) ----
@@ -298,6 +481,7 @@ impl PilotCore {
             group_naming_preset: bundle.group_naming_preset,
             proxy_count: summary.proxy_names.len(),
             group_count: summary.group_names.len(),
+            rule_count: summary.rule_count,
             revision: bundle.revision.revision,
             logical_slot_selections: BTreeMap::new(),
             yaml_file,
@@ -344,6 +528,7 @@ impl PilotCore {
             group_naming_preset: None,
             proxy_count: summary.proxy_names.len(),
             group_count: summary.group_names.len(),
+            rule_count: summary.rule_count,
             revision: 1,
             logical_slot_selections: BTreeMap::new(),
             yaml_file,
@@ -385,6 +570,7 @@ impl PilotCore {
             group_naming_preset: None,
             proxy_count: summary.proxy_names.len(),
             group_count: summary.group_names.len(),
+            rule_count: summary.rule_count,
             revision: 1,
             logical_slot_selections: BTreeMap::new(),
             yaml_file,
@@ -458,6 +644,7 @@ impl PilotCore {
             group_naming_preset: preset,
             proxy_count: summary.proxy_names.len(),
             group_count: summary.group_names.len(),
+            rule_count: summary.rule_count,
             revision: 1,
             logical_slot_selections: BTreeMap::new(),
             yaml_file,
@@ -558,6 +745,7 @@ impl PilotCore {
                 p.group_naming_preset = new_preset.clone();
                 p.proxy_count = summary.proxy_names.len();
                 p.group_count = summary.group_names.len();
+                p.rule_count = summary.rule_count;
                 if let Some(hub) = p.paired_hub.as_mut() {
                     hub.known_revision = new_rev;
                     hub.last_synced_at = Some(now_unix());
@@ -663,6 +851,7 @@ impl PilotCore {
             let (rendered, preserved) = profiles::synthesize_runtime_yaml(
                 &raw_yaml,
                 st.settings.mixed_port,
+                st.settings.allow_lan,
                 ctrl_port,
                 &ctrl_secret,
                 &st.settings.routing_mode,
@@ -749,6 +938,7 @@ impl PilotCore {
         let (rendered, preserved) = profiles::synthesize_runtime_yaml(
             &raw_yaml,
             st.settings.mixed_port,
+            st.settings.allow_lan,
             ctrl_port,
             &secret,
             &st.settings.routing_mode,
@@ -882,10 +1072,18 @@ impl PilotCore {
 
     pub async fn poll_telemetry_once(&self) -> Result<TelemetrySnapshot> {
         let mut st = self.inner.lock().await;
-        if st.engine.status().state == EngineState::Running
-            && let Ok(conns) = st.engine.fetch_connections().await
-        {
-            st.telemetry.ingest_mihomo_snapshot(now_unix(), conns);
+        let eng_status = st.engine.status();
+        if eng_status.state == EngineState::Running {
+            if let Ok(conns) = st.engine.fetch_connections().await {
+                st.telemetry.ingest_mihomo_snapshot(now_unix(), conns);
+            }
+            if let Some(os_mem) = eng_status.pid.and_then(network::read_process_memory_bytes) {
+                st.last_core_memory_bytes = os_mem;
+            } else if let Ok(core_mem) = st.engine.fetch_core_memory_bytes().await {
+                st.last_core_memory_bytes = core_mem;
+            }
+        } else {
+            st.last_core_memory_bytes = 0;
         }
         Ok(st.telemetry.snapshot())
     }

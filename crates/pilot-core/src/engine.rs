@@ -33,6 +33,8 @@ pub struct EngineStatus {
     pub binary_path: Option<String>,
     pub version: Option<String>,
     pub mixed_port: u16,
+    pub allow_lan: bool,
+    pub uptime_secs: u64,
     pub controller_addr: Option<String>,
     pub pid: Option<u32>,
     pub last_error: Option<String>,
@@ -49,52 +51,98 @@ pub struct ProxyNodeInfo {
     pub logical_slot: Option<String>,
 }
 
+fn deserialize_null_default<'de, D, T>(deserializer: D) -> std::result::Result<T, D::Error>
+where
+    T: Default + Deserialize<'de>,
+    D: serde::Deserializer<'de>,
+{
+    let opt = Option::deserialize(deserializer)?;
+    Ok(opt.unwrap_or_default())
+}
+
 #[derive(Clone, Debug, Deserialize)]
 pub struct MihomoConnectionsResponse {
-    #[serde(default, rename = "downloadTotal")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "downloadTotal"
+    )]
     pub download_total: u64,
-    #[serde(default, rename = "uploadTotal")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "uploadTotal"
+    )]
     pub upload_total: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub connections: Vec<MihomoConnection>,
 }
 
 #[derive(Clone, Debug, Deserialize)]
 pub struct MihomoConnection {
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub id: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub upload: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub download: u64,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub start: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub chains: Vec<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub rule: String,
-    #[serde(default, rename = "rulePayload")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "rulePayload"
+    )]
     pub rule_payload: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub metadata: MihomoConnMeta,
 }
 
 #[derive(Clone, Debug, Default, Deserialize)]
 pub struct MihomoConnMeta {
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub network: String,
-    #[serde(default, rename = "type")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "type"
+    )]
     pub conn_type: String,
-    #[serde(default, rename = "sourceIP")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "sourceIP"
+    )]
     pub source_ip: String,
-    #[serde(default, rename = "destinationIP")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "destinationIP"
+    )]
     pub destination_ip: String,
-    #[serde(default, rename = "sourcePort")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "sourcePort"
+    )]
     pub source_port: String,
-    #[serde(default, rename = "destinationPort")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "destinationPort"
+    )]
     pub destination_port: String,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "deserialize_null_default")]
     pub host: String,
-    #[serde(default, rename = "processPath")]
+    #[serde(
+        default,
+        deserialize_with = "deserialize_null_default",
+        rename = "processPath"
+    )]
     pub process_path: String,
 }
 
@@ -152,6 +200,8 @@ pub struct MihomoEngine {
     state: EngineState,
     version: Option<String>,
     mixed_port: u16,
+    allow_lan: bool,
+    started_at: Option<i64>,
     controller_port: Option<u16>,
     controller_secret: Option<String>,
     last_error: Option<String>,
@@ -172,6 +222,8 @@ impl MihomoEngine {
             state: EngineState::Stopped,
             version: None,
             mixed_port,
+            allow_lan: false,
+            started_at: None,
             controller_port: None,
             controller_secret: None,
             last_error: None,
@@ -187,7 +239,25 @@ impl MihomoEngine {
         self.mixed_port = port;
     }
 
+    pub fn set_allow_lan_flag(&mut self, allow_lan: bool) {
+        self.allow_lan = allow_lan;
+    }
+
+    pub fn controller_auth_info(&self) -> Option<(u16, String)> {
+        if self.state != EngineState::Running {
+            return None;
+        }
+        Some((self.controller_port?, self.controller_secret.clone()?))
+    }
+
     pub fn status(&self) -> EngineStatus {
+        let uptime_secs = if self.state == EngineState::Running {
+            self.started_at
+                .map(|s| crate::pairing::now_unix().saturating_sub(s).max(0) as u64)
+                .unwrap_or(0)
+        } else {
+            0
+        };
         EngineStatus {
             state: self.state.clone(),
             engine_name: "mihomo".into(),
@@ -197,6 +267,8 @@ impl MihomoEngine {
                 .map(|p| p.to_string_lossy().into_owned()),
             version: self.version.clone(),
             mixed_port: self.mixed_port,
+            allow_lan: self.allow_lan,
+            uptime_secs,
             controller_addr: self.controller_port.map(|p| format!("127.0.0.1:{p}")),
             pid: self.child.as_ref().and_then(Child::id),
             last_error: self.last_error.clone(),
@@ -280,6 +352,7 @@ impl MihomoEngine {
         if let Some(ver) = ready_version {
             self.version = Some(ver);
             self.state = EngineState::Running;
+            self.started_at = Some(crate::pairing::now_unix());
             Ok(self.status())
         } else {
             self.stop().await.ok();
@@ -296,6 +369,7 @@ impl MihomoEngine {
             let _ = child.wait().await;
         }
         self.state = EngineState::Stopped;
+        self.started_at = None;
         self.controller_port = None;
         self.controller_secret = None;
         Ok(())
@@ -456,6 +530,77 @@ impl MihomoEngine {
             bail!("PATCH /configs failed: HTTP {}", resp.status());
         }
         Ok(())
+    }
+
+    pub async fn set_allow_lan(&mut self, allow_lan: bool) -> Result<()> {
+        self.allow_lan = allow_lan;
+        if self.state != EngineState::Running {
+            return Ok(());
+        }
+        let (base, secret) = self.controller_auth()?;
+        let bind_addr = if allow_lan { "*" } else { "127.0.0.1" };
+        let resp = self
+            .http
+            .patch(format!("{base}/configs"))
+            .bearer_auth(&secret)
+            .json(&serde_json::json!({
+                "allow-lan": allow_lan,
+                "bind-address": bind_addr,
+            }))
+            .send()
+            .await
+            .context("PATCH /configs allow-lan")?;
+        if !resp.status().is_success() {
+            bail!("PATCH /configs allow-lan failed: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    /// Reads the first NDJSON memory frame from Mihomo's streaming `/memory` endpoint.
+    /// Does NOT call `.text()` (which would hang on the infinite stream).
+    pub async fn fetch_core_memory_bytes(&self) -> Result<u64> {
+        let (base, secret) = self.controller_auth()?;
+        let mut resp = self
+            .http
+            .get(format!("{base}/memory"))
+            .bearer_auth(&secret)
+            .timeout(Duration::from_secs(2))
+            .send()
+            .await
+            .context("GET /memory")?;
+        if !resp.status().is_success() {
+            bail!("GET /memory failed: HTTP {}", resp.status());
+        }
+        let mut buf = Vec::with_capacity(128);
+        let deadline = tokio::time::Instant::now() + Duration::from_millis(1800);
+        while tokio::time::Instant::now() < deadline {
+            let rem = deadline.saturating_duration_since(tokio::time::Instant::now());
+            match tokio::time::timeout(rem, resp.chunk()).await {
+                Ok(Ok(Some(chunk))) => {
+                    buf.extend_from_slice(&chunk);
+                    if let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                        let line = std::str::from_utf8(&buf[..pos]).unwrap_or("");
+                        if let Ok(v) = serde_json::from_str::<Value>(line)
+                            && let Some(inuse) = v.get("inuse").and_then(Value::as_u64)
+                        {
+                            return Ok(inuse);
+                        }
+                    }
+                    if buf.len() > 4096 {
+                        break;
+                    }
+                }
+                _ => break,
+            }
+        }
+        // Try parsing buffer even without trailing newline.
+        if let Ok(line) = std::str::from_utf8(&buf)
+            && let Ok(v) = serde_json::from_str::<Value>(line.trim())
+            && let Some(inuse) = v.get("inuse").and_then(Value::as_u64)
+        {
+            return Ok(inuse);
+        }
+        bail!("timed out reading /memory frame")
     }
 
     pub async fn close_all_connections(&self) -> Result<()> {
