@@ -191,7 +191,24 @@ fn show_main(app: &AppHandle) {
     }
 }
 
+fn acquire_single_instance_lock() -> Option<std::net::TcpListener> {
+    // Bind a dedicated local-only loopback single-instance sentinel socket on a deterministic
+    // high unprivileged port so a second desktop launch exits cleanly without racing Mihomo.
+    let port: u16 = std::env::var("FTLNAV_PILOT_INSTANCE_LOCK_PORT")
+        .ok()
+        .and_then(|v| v.parse().ok())
+        .unwrap_or(48791);
+    std::net::TcpListener::bind(("127.0.0.1", port)).ok()
+}
+
 fn main() {
+    let _single_instance_guard = match acquire_single_instance_lock() {
+        Some(guard) => guard,
+        None => {
+            eprintln!("FTL Nav Pilot is already running.");
+            std::process::exit(0);
+        }
+    };
     let core = PilotCore::open(None).expect("open FTL Nav Pilot core");
     let poller = core.clone();
     let shutdown_core = core.clone();

@@ -145,7 +145,7 @@ pub fn parse_pairing_input(
     let trimmed = input.trim();
     ensure!(!trimmed.is_empty(), "pairing input must not be empty");
 
-    let (carrier, hub_key) = if trimmed.starts_with('{') {
+    let (carrier, hub_key, bundle_meta) = if trimmed.starts_with('{') {
         let bundle: PairingBundleInput =
             serde_json::from_str(trimmed).context("invalid .ftlnav-pair JSON bundle")?;
         ensure!(
@@ -158,7 +158,11 @@ pub fn parse_pairing_input(
             .filter(|s| !s.is_empty())
             .unwrap_or(bundle.hub_verify_key.trim())
             .to_ascii_lowercase();
-        (bundle.carrier, key)
+        (
+            bundle.carrier,
+            key,
+            Some((bundle.hub_id, bundle.hub_origin, bundle.hub_key_fingerprint)),
+        )
     } else {
         let key = explicit_hub_verify_key
             .map(str::trim)
@@ -169,7 +173,7 @@ pub fn parse_pairing_input(
                 )
             })?
             .to_ascii_lowercase();
-        (trimmed.to_string(), key)
+        (trimmed.to_string(), key, None)
     };
 
     validate_hex32(&hub_key).map_err(|_| {
@@ -179,6 +183,27 @@ pub fn parse_pairing_input(
         .map_err(|e| anyhow!("invalid invitation carrier: {e}"))?;
     validate_canonical_origin(&inv.hub.origin)
         .map_err(|e| anyhow!("invalid Hub origin in invitation: {e}"))?;
+
+    if let Some((b_hub_id, b_origin, b_fp)) = bundle_meta {
+        if let Some(expected_id) = b_hub_id {
+            ensure!(
+                inv.hub.id == expected_id,
+                "untrusted_hub: .ftlnav-pair hub_id does not match signed invitation"
+            );
+        }
+        if let Some(expected_origin) = b_origin {
+            ensure!(
+                inv.hub.origin == expected_origin,
+                "untrusted_hub: .ftlnav-pair hub_origin does not match signed invitation"
+            );
+        }
+        if let Some(expected_fp) = b_fp {
+            ensure!(
+                key_fingerprint(&hub_key).eq_ignore_ascii_case(expected_fp.trim()),
+                "untrusted_hub: .ftlnav-pair hub_key_fingerprint does not match verify key"
+            );
+        }
+    }
 
     // Strict pin-before-disclosure: verify Hub signature on the invitation BEFORE contacting the Hub!
     verify_frame(&inv, &inv.signature, &hub_key).map_err(|_| {
@@ -470,6 +495,10 @@ pub async fn sync_paired_hub(
         "stale_revision: Hub returned regression revision {} < {}",
         payload.revision.revision,
         record.known_revision
+    );
+    ensure!(
+        now_unix() < payload.revision.valid_until,
+        "expired: RevisionFrame valid_until has already elapsed"
     );
 
     let yaml_bytes = STANDARD

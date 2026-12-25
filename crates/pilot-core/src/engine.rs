@@ -104,7 +104,7 @@ pub fn pick_free_loopback_port() -> Result<u16> {
 }
 
 pub fn generate_controller_secret() -> Result<String> {
-    let mut bytes = [0u8; 24];
+    let mut bytes = [0u8; 32];
     SystemRandom::new()
         .fill(&mut bytes)
         .map_err(|_| anyhow!("CSPRNG failed"))?;
