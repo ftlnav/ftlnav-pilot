@@ -64,6 +64,7 @@ rules:
         .unwrap();
     assert_eq!(profile.proxy_count, 2);
     assert_eq!(profile.group_count, 3);
+    assert_eq!(profile.rule_count, 3);
 
     core.select_proxy("PROXY".into(), "Bay 94 VLESS+REALITY".into())
         .await
@@ -168,7 +169,24 @@ rules:
             .await;
         assert!(rej.is_err() || !rej.unwrap().status().is_success());
 
-        let _snap = core.poll_telemetry_once().await.unwrap();
+        let snap = core.poll_telemetry_once().await.unwrap();
+        assert!(
+            !snap.series.is_empty(),
+            "expected real Mihomo /connections telemetry sample"
+        );
+        let live_ov = core.overview().await;
+        assert!(live_ov.memory.app_bytes > 0, "expected real Pilot app RSS");
+        assert!(
+            live_ov.memory.core_bytes > 0,
+            "expected real Mihomo /memory core RSS"
+        );
+        assert!(live_ov.memory.total_bytes >= live_ov.memory.app_bytes + live_ov.memory.core_bytes);
+        // Verify live allow_lan toggle works on running Mihomo and restores cleanly to false
+        core.set_allow_lan(true).await.unwrap();
+        assert!(core.overview().await.engine.allow_lan);
+        core.set_allow_lan(false).await.unwrap();
+        assert!(!core.overview().await.engine.allow_lan);
+
         let stopped = core.stop_engine().await.unwrap();
         assert_eq!(
             stopped.state,

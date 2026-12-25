@@ -1,22 +1,48 @@
-import { useCallback, useEffect, useMemo, useState } from 'react'
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react'
 import {
+  Activity,
+  ArrowDown,
+  ArrowUp,
+  ArrowUpDown,
+  Check,
+  ChevronRight,
+  Clock,
   Compass,
+  Copy,
+  Cpu,
+  FileCode2,
+  FolderCog,
+  Globe,
   Globe2,
   Languages,
   Layers,
   Link2,
+  Network,
+  Pause,
   Play,
   RefreshCw,
+  Route,
   ScrollText,
   Settings,
   Shield,
-  Square,
+  ShieldCheck,
   Trash2,
+  Wifi,
+  X,
   Zap,
 } from 'lucide-react'
-import { TimeSeriesChart, formatUnitValue, type TimeSeries } from '@dashboard-collections/framework/charts'
+import {
+  ControlToggleTile,
+  HeroStatusCard,
+  SegmentedControlBar,
+  ServiceProbeCard,
+  SparklineStatCard,
+  SplitResourceCard,
+  StrategyGroupMiniGrid,
+  type ServiceProbeItem,
+  type StrategyGroupMiniItem,
+} from '@dashboard-collections/framework/cockpit'
 import { GeoFlowMap, type GeoFlowArc, type GeoFlowNode } from '@dashboard-collections/framework/geo'
-import { HudFrame } from '@dashboard-collections/framework/hud'
 import { EmptyState, StatusBadge } from '@dashboard-collections/framework/overlays'
 import { AppShell, type ShellNavItem } from '@dashboard-collections/framework/shell'
 import { DataTable, MetricCard, type DataTableColumn } from '@dashboard-collections/framework/table'
@@ -30,7 +56,8 @@ import {
 } from './api/bridge.ts'
 import { pilotMessages, type PilotLocale } from './i18n/messages.ts'
 
-type PilotTab = 'dashboard' | 'proxies' | 'connections' | 'profiles' | 'logs' | 'settings'
+type PilotTab = 'dashboard' | 'proxies' | 'profiles' | 'connections' | 'tools' | 'settings'
+type ActivityTab = 'live' | 'recent' | 'dns' | 'map'
 type SkinId = 'command-deck' | 'flight-hud' | 'classic' | 'minimal'
 
 function mapSkinToLayout(skin: SkinId): 'sidebar' | 'topbar' | 'minimal' {
@@ -39,16 +66,57 @@ function mapSkinToLayout(skin: SkinId): 'sidebar' | 'topbar' | 'minimal' {
   return 'sidebar'
 }
 
-function formatBytes(bytes: number): string {
+function splitRate(bps: number): { num: string; unit: string } {
+  if (bps < 1024) return { num: String(Math.round(bps)), unit: 'B/s' }
+  if (bps < 1024 * 1024) return { num: (bps / 1024).toFixed(bps < 10240 ? 1 : 0), unit: 'KB/s' }
+  if (bps < 1024 * 1024 * 1024) return { num: (bps / (1024 * 1024)).toFixed(1), unit: 'MB/s' }
+  return { num: (bps / (1024 * 1024 * 1024)).toFixed(2), unit: 'GB/s' }
+}
+
+function formatCompactBytes(bytes: number): string {
   if (bytes < 1024) return `${bytes} B`
-  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KiB`
-  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(2)} MiB`
-  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GiB`
+  if (bytes < 1024 * 1024) return `${(bytes / 1024).toFixed(1)} KB`
+  if (bytes < 1024 * 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MB`
+  return `${(bytes / (1024 * 1024 * 1024)).toFixed(2)} GB`
+}
+
+function formatMb(bytes: number): string {
+  const mb = bytes / (1024 * 1024)
+  return `${mb >= 100 ? mb.toFixed(0) : mb.toFixed(1)} MB`
+}
+
+function formatUptime(secs: number): string {
+  const h = Math.floor(secs / 3600)
+  const m = Math.floor((secs % 3600) / 60)
+  const s = secs % 60
+  return [h, m, s].map(v => String(v).padStart(2, '0')).join(':')
+}
+
+function formatDurationShort(secs: number): string {
+  if (secs < 60) return `${secs} s`
+  if (secs < 3600) return `${Math.floor(secs / 60)}m ${secs % 60}s`
+  return `${Math.floor(secs / 3600)}h ${Math.floor((secs % 3600) / 60)}m`
+}
+
+function formatRelativeAge(ts: number, isZh: boolean): string {
+  if (!ts) return '—'
+  const diff = Math.max(0, Math.floor(Date.now() / 1000) - ts)
+  if (diff < 60) return isZh ? '刚刚更新' : 'Updated just now'
+  if (diff < 3600) {
+    const mins = Math.floor(diff / 60)
+    return isZh ? `更新于 ${mins} 分钟前` : `Updated ${mins}m ago`
+  }
+  const hrs = Math.floor(diff / 3600)
+  return isZh ? `更新于 ${hrs} 小时前` : `Updated ${hrs}h ago`
 }
 
 function formatTime(ts: number): string {
-  const d = new Date(ts * 1000)
-  return d.toTimeString().slice(0, 8)
+  return new Date(ts * 1000).toTimeString().slice(0, 8)
+}
+
+function monogramOf(name: string): string {
+  const stripped = name.replace(/^[^\p{L}\p{N}]+/u, '')
+  return (stripped.slice(0, 1) || name.slice(0, 1) || '?').toUpperCase()
 }
 
 export function App() {
@@ -56,11 +124,25 @@ export function App() {
   const [proxies, setProxies] = useState<ProxyNodeInfo[]>([])
   const [logs, setLogs] = useState<LogEntry[]>([])
   const [activeTab, setActiveTab] = useState<PilotTab>('dashboard')
+  const [activityTab, setActivityTab] = useState<ActivityTab>('live')
   const [sidebarCollapsed, setSidebarCollapsed] = useState(false)
   const [busy, setBusy] = useState(false)
+  const [probingExit, setProbingExit] = useState(false)
+  const [probingServices, setProbingServices] = useState(false)
+  const [copiedLan, setCopiedLan] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
   const [infoMsg, setInfoMsg] = useState('')
+
+  // Strategy group inline quick-switch popover on Dashboard + active group tab on Proxies page
+  const [quickSwitchGroup, setQuickSwitchGroup] = useState<string | null>(null)
+  const [selectedProxyGroup, setSelectedProxyGroup] = useState<string>('')
+  const [sortByDelay, setSortByDelay] = useState(false)
+  const [batchTesting, setBatchTesting] = useState(false)
   const [delayMap, setDelayMap] = useState<Record<string, number | 'testing' | 'err'>>({})
+
+  // Requests page disposition filter & search
+  const [dispFilter, setDispFilter] = useState<'ALL' | 'PROXY' | 'DIRECT' | 'REJECT'>('ALL')
+  const [reqSearch, setReqSearch] = useState('')
 
   // Native Pairing v1 form state
   const [pairInput, setPairInput] = useState('')
@@ -74,6 +156,7 @@ export function App() {
 
   // Settings draft
   const [settingsDraft, setSettingsDraft] = useState<PilotSettings | null>(null)
+  const prevRunningRef = useRef(false)
 
   const refreshAll = useCallback(async () => {
     try {
@@ -86,6 +169,15 @@ export function App() {
       setProxies(px)
       setLogs(lg)
       setSettingsDraft(prev => prev ?? ov.settings)
+      setDelayMap(prev => {
+        const next = { ...prev }
+        for (const p of px) {
+          if (typeof p.delay_ms === 'number' && next[p.name] !== 'testing') {
+            next[p.name] = p.delay_ms
+          }
+        }
+        return next
+      })
     } catch (err) {
       setErrorMsg(err instanceof Error ? err.message : String(err))
     }
@@ -95,16 +187,33 @@ export function App() {
     void refreshAll()
     const timer = window.setInterval(() => {
       void refreshAll()
-    }, 2000)
+    }, 1000)
     return () => window.clearInterval(timer)
   }, [refreshAll])
 
-  const locale: PilotLocale = (overview?.settings.language === 'en' ? 'en' : 'zh-CN')
+  // Auto-trigger real Exit IP + Service Probes once when engine transitions Stopped -> Running
+  const isRunning = overview?.engine.state === 'running'
+  useEffect(() => {
+    if (isRunning && !prevRunningRef.current) {
+      prevRunningRef.current = true
+      void pilotApi.refreshExitIp().then(() => refreshAll()).catch(() => {})
+      void pilotApi.refreshProbes().then(() => refreshAll()).catch(() => {})
+    } else if (!isRunning) {
+      prevRunningRef.current = false
+    }
+  }, [isRunning, refreshAll])
+
+  const locale: PilotLocale = overview?.settings.language === 'en' ? 'en' : 'zh-CN'
   const t = pilotMessages[locale]
   const isZh = locale === 'zh-CN'
   const skin: SkinId = overview?.settings.skin ?? 'command-deck'
   const themeMode = overview?.settings.theme_mode ?? 'dark'
-  const isRunning = overview?.engine.state === 'running'
+
+  // Sync active themeMode and skin onto document root so framework Light/OLED/Flight-HUD CSS variables apply globally.
+  useEffect(() => {
+    document.documentElement.dataset.theme = themeMode
+    document.documentElement.dataset.skin = skin
+  }, [themeMode, skin])
 
   const runAction = async (fn: () => Promise<void>, successNote?: string) => {
     setBusy(true)
@@ -131,26 +240,29 @@ export function App() {
     })
   }
 
-  // Build framework TimeSeries from pilot-core telemetry
-  const chartSeries: TimeSeries[] = useMemo(() => {
-    const pts = overview?.telemetry.series ?? []
-    return [
-      {
-        id: 'download',
-        label: isZh ? '下行速率 (Download)' : 'Download',
-        color: '#38bdf8',
-        unit: 'bytes/s',
-        points: pts.map(p => ({ ts: p.ts * 1000, value: p.download_bps })),
-      },
-      {
-        id: 'upload',
-        label: isZh ? '上行速率 (Upload)' : 'Upload',
-        color: '#a78bfa',
-        unit: 'bytes/s',
-        points: pts.map(p => ({ ts: p.ts * 1000, value: p.upload_bps })),
-      },
-    ]
-  }, [overview?.telemetry.series, isZh])
+  const handleRefreshExitIp = async (mode?: 'proxy' | 'direct') => {
+    setProbingExit(true)
+    try {
+      await pilotApi.refreshExitIp(mode)
+      await refreshAll()
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setProbingExit(false)
+    }
+  }
+
+  const handleRefreshProbes = async () => {
+    setProbingServices(true)
+    try {
+      await pilotApi.refreshProbes()
+      await refreshAll()
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : String(err))
+    } finally {
+      setProbingServices(false)
+    }
+  }
 
   // Build framework GeoFlowMap nodes & arcs (showing BOTH PROXY and DIRECT!)
   const { geoNodes, geoArcs } = useMemo(() => {
@@ -179,113 +291,193 @@ export function App() {
     return { geoNodes: nodes, geoArcs: arcs }
   }, [overview?.telemetry.geo_map])
 
+  const proxyByName = useMemo(() => {
+    const m = new Map<string, ProxyNodeInfo>()
+    for (const p of proxies) m.set(p.name, p)
+    return m
+  }, [proxies])
+
   const proxyGroups = useMemo(() => proxies.filter(p => p.all.length > 0), [proxies])
+
+  useEffect(() => {
+    if (proxyGroups.length > 0 && !proxyGroups.some(g => g.name === selectedProxyGroup)) {
+      const preferred =
+        proxyGroups.find(g => g.logical_slot === 'proxy') ??
+        proxyGroups.find(g => g.name === 'GLOBAL') ??
+        proxyGroups[0]
+      setSelectedProxyGroup(preferred.name)
+    }
+  }, [proxyGroups, selectedProxyGroup])
+
   const activeProfile = useMemo(
     () => overview?.profiles.find(p => p.active) ?? overview?.profiles[0] ?? null,
     [overview?.profiles],
   )
 
+  // Sparkline 60-point arrays (1s resolution)
+  const uploadPoints = useMemo(() => {
+    const pts = (overview?.telemetry.series ?? []).slice(-60).map(s => s.upload_bps)
+    return pts.length >= 2 ? pts : [0, 0]
+  }, [overview?.telemetry.series])
+
+  const downloadPoints = useMemo(() => {
+    const pts = (overview?.telemetry.series ?? []).slice(-60).map(s => s.download_bps)
+    return pts.length >= 2 ? pts : [0, 0]
+  }, [overview?.telemetry.series])
+
+  const upSplit = splitRate(overview?.telemetry.upload_bps ?? 0)
+  const downSplit = splitRate(overview?.telemetry.download_bps ?? 0)
+  const peakUp = splitRate(overview?.telemetry.peak_upload_bps ?? 0)
+  const peakDown = splitRate(overview?.telemetry.peak_download_bps ?? 0)
+
+  // Service probes mapped to framework ServiceProbeItem
+  const serviceProbeItems: ServiceProbeItem[] = useMemo(() => {
+    const results = overview?.service_probes ?? []
+    if (results.length > 0) {
+      return results.slice(0, 3).map(r => ({
+        id: r.id,
+        label: r.name,
+        badgeText: r.name.slice(0, 1).toUpperCase(),
+        latencyMs: r.latency_ms,
+        status: !r.ok ? 'fail' : (r.latency_ms ?? 0) > 800 ? 'slow' : 'ok',
+        statusText: !r.ok ? t.probeFailed : undefined,
+      }))
+    }
+    const hubLabel = activeProfile?.paired_hub ? 'FTL Hub' : 'Cloudflare'
+    return [
+      { id: 'google', label: 'Google', badgeText: 'G', status: 'pending', statusText: t.probeIdle },
+      { id: 'github', label: 'GitHub', badgeText: 'GH', status: 'pending', statusText: t.probeIdle },
+      { id: 'third', label: hubLabel, badgeText: 'F', status: 'pending', statusText: t.probeIdle },
+    ]
+  }, [overview?.service_probes, activeProfile?.paired_hub, t.probeFailed, t.probeIdle])
+
+  // Strategy group mini items for Row 4 Right
+  const strategyMiniItems: StrategyGroupMiniItem[] = useMemo(
+    () =>
+      proxyGroups.map(g => {
+        const selected = g.now ?? g.all[0] ?? '—'
+        const selDelay = delayMap[selected]
+        return {
+          id: g.name,
+          monogram: monogramOf(g.name),
+          name: g.name,
+          selected,
+          slotTag: g.logical_slot ?? undefined,
+          delayMs: typeof selDelay === 'number' ? selDelay : proxyByName.get(selected)?.delay_ms ?? null,
+          active: quickSwitchGroup === g.name,
+        }
+      }),
+    [proxyGroups, delayMap, proxyByName, quickSwitchGroup],
+  )
+
+  const liveConnections = useMemo(
+    () => (overview?.telemetry.connections ?? []).filter(c => c.active),
+    [overview?.telemetry.connections],
+  )
+  const recentRequests = useMemo(() => {
+    const recent = overview?.telemetry.recent_requests ?? []
+    if (recent.length > 0) return recent
+    return overview?.telemetry.connections ?? []
+  }, [overview?.telemetry.recent_requests, overview?.telemetry.connections])
+
+  const filteredRequests = useMemo(() => {
+    const list = overview?.telemetry.connections ?? []
+    const q = reqSearch.trim().toLowerCase()
+    return list.filter(c => {
+      if (dispFilter !== 'ALL' && c.disposition !== dispFilter) return false
+      if (!q) return true
+      return (
+        c.host.toLowerCase().includes(q) ||
+        c.exit_node.toLowerCase().includes(q) ||
+        c.process_name.toLowerCase().includes(q) ||
+        c.rule.toLowerCase().includes(q)
+      )
+    })
+  }, [overview?.telemetry.connections, dispFilter, reqSearch])
+
   const navItems: ShellNavItem[] = [
     { id: 'dashboard', label: t.navDashboard, icon: <Compass size={16} />, group: 'flight' },
-    { id: 'proxies', label: t.navProxies, icon: <Layers size={16} />, group: 'network' },
-    { id: 'connections', label: t.navConnections, icon: <Globe2 size={16} />, group: 'network' },
-    { id: 'profiles', label: t.navProfiles, icon: <Link2 size={16} />, group: 'network' },
-    { id: 'logs', label: t.navLogs, icon: <ScrollText size={16} />, group: 'system' },
+    { id: 'proxies', label: t.navProxies, icon: <Globe size={16} />, group: 'network' },
+    { id: 'profiles', label: t.navProfiles, icon: <FileCode2 size={16} />, group: 'network' },
+    { id: 'connections', label: t.navConnections, icon: <Clock size={16} />, group: 'network' },
+    { id: 'tools', label: t.navTools, icon: <FolderCog size={16} />, group: 'system' },
     { id: 'settings', label: t.navSettings, icon: <Settings size={16} />, group: 'system' },
   ]
 
   const connColumns: DataTableColumn<ConnectionRecord>[] = [
     {
+      id: 'process',
+      header: t.colSource,
+      sortValue: row => row.process_name || row.network,
+      render: row => (
+        <span className="pilot-proc-cell">
+          <span className="pilot-proc-mono">{monogramOf(row.process_name || row.network || 'P')}</span>
+          <span>{row.process_name || 'loopback'}</span>
+        </span>
+      ),
+    },
+    {
       id: 'host',
-      header: isZh ? '目标域名 / IP' : 'Destination',
+      header: t.colTarget,
       sortValue: row => row.host,
       render: row => (
         <div>
           <strong>{row.host}</strong>
-          <div style={{ fontSize: '0.75rem', opacity: 0.72 }}>
-            {row.network} · {row.destination_ip}:{row.destination_port}
-            {row.process_name ? ` · ${row.process_name}` : ''}
-          </div>
+          {row.destination_port ? `:${row.destination_port}` : ''}
         </div>
       ),
     },
     {
       id: 'disposition',
-      header: isZh ? '分流状态' : 'Disposition',
+      header: t.colExit,
       sortValue: row => row.disposition,
       render: row => (
-        <StatusBadge
-          status={row.disposition === 'PROXY' ? 'healthy' : row.disposition === 'DIRECT' ? 'info' : 'critical'}
-          label={row.disposition}
-        />
-      ),
-    },
-    {
-      id: 'exit_node',
-      header: isZh ? '出口 / 策略链' : 'Exit / Chain',
-      sortValue: row => row.exit_node,
-      render: row => (
-        <div>
-          <code>{row.exit_node}</code>
-          <div style={{ fontSize: '0.74rem', opacity: 0.7 }}>{row.rule} {row.rule_payload}</div>
-        </div>
-      ),
-    },
-    {
-      id: 'traffic',
-      header: isZh ? '流量' : 'Traffic',
-      sortValue: row => row.upload_bytes + row.download_bytes,
-      render: row => (
-        <span style={{ fontFamily: 'var(--dc-font-mono)' }}>
-          ↑ {formatBytes(row.upload_bytes)} / ↓ {formatBytes(row.download_bytes)}
+        <span className="pilot-disp-text" data-disp={row.disposition}>
+          {row.exit_node}
         </span>
       ),
     },
     {
-      id: 'geo',
-      header: isZh ? '归属地' : 'Region',
-      render: row => (row.geo ? `${row.geo.label} (${row.geo.time_zone})` : '—'),
+      id: 'traffic',
+      header: `${t.colDown} / ${t.colUp}`,
+      sortValue: row => row.download_bytes + row.upload_bytes,
+      render: row => (
+        <span style={{ fontFamily: 'var(--dc-font-mono)' }}>
+          ↓ {formatCompactBytes(row.download_bytes)} · ↑ {formatCompactBytes(row.upload_bytes)}
+        </span>
+      ),
+    },
+    {
+      id: 'duration',
+      header: t.colDuration,
+      sortValue: row => row.duration_secs,
+      render: row => formatDurationShort(row.duration_secs),
     },
   ]
 
+  // Slim header actions: ONLY FTL Hub pairing pill + refresh + language (NO bloated duplicates!)
   const headerActions = (
     <div className="pilot-actions" data-testid="pilot-header-actions">
-      <StatusBadge
-        status={isRunning ? 'healthy' : overview?.engine.state === 'error' ? 'critical' : 'unknown'}
-        label={
-          isRunning
-            ? `${t.running} :${overview?.engine.mixed_port}`
-            : overview?.engine.state === 'error'
-              ? t.error
-              : t.stopped
-        }
-      />
-      <div className="pilot-segmented" role="group" aria-label="Routing mode" data-testid="routing-mode-switch">
-        {(['rule', 'global', 'direct'] as const).map(mode => (
-          <button
-            key={mode}
-            type="button"
-            data-active={overview?.settings.routing_mode === mode}
-            onClick={() => void runAction(async () => { await pilotApi.setRoutingMode(mode) })}
-          >
-            {mode === 'rule' ? t.modeRule : mode === 'global' ? t.modeGlobal : t.modeDirect}
-          </button>
-        ))}
-      </div>
+      {activeProfile && (
+        <div className="pilot-header-pill" data-testid="pilot-hub-status-pill">
+          <ShieldCheck size={13} />
+          <span>{activeProfile.name}</span>
+          <strong>
+            {activeProfile.kind === 'paired_hub'
+              ? `${t.profileKindPaired} rev #${activeProfile.revision}`
+              : `rev #${activeProfile.revision}`}
+          </strong>
+          {activeProfile.group_naming_preset && <span>· {activeProfile.group_naming_preset}</span>}
+        </div>
+      )}
       <button
         type="button"
-        className={`pilot-btn small ${isRunning ? 'danger' : 'primary'}`}
-        disabled={busy}
-        data-testid="engine-toggle-btn"
-        onClick={() =>
-          void runAction(async () => {
-            if (isRunning) await pilotApi.stopEngine()
-            else await pilotApi.startEngine()
-          })
-        }
+        className="pilot-btn small"
+        onClick={() => void refreshAll()}
+        title="Refresh"
+        data-testid="pilot-refresh-btn"
       >
-        {isRunning ? <Square size={13} /> : <Play size={13} />}
-        {isRunning ? t.disconnect : t.connect}
+        <RefreshCw size={13} />
       </button>
       <button
         type="button"
@@ -293,32 +485,124 @@ export function App() {
         onClick={toggleLanguage}
         data-testid="lang-toggle-btn"
       >
-        <Languages size={14} /> {locale === 'zh-CN' ? 'EN' : '中文'}
+        <Languages size={13} /> {locale === 'zh-CN' ? 'EN' : '中文'}
       </button>
     </div>
   )
 
   const brand = (
     <div className="pilot-brand" data-testid="pilot-brand">
-      <Compass size={18} />
+      <Compass size={17} />
       <span>{t.appName}</span>
-      <span className="pilot-brand-badge">v{overview?.version ?? '0.1.0'}</span>
+      <span className="pilot-brand-badge">v{overview?.version ?? '0.1.0-alpha.2'}</span>
     </div>
   )
 
-  const wrapHud = (title: string, children: React.ReactNode) =>
-    skin === 'flight-hud' ? (
-      <HudFrame title={title}>{children}</HudFrame>
-    ) : (
-      <section className="pilot-panel">{children}</section>
-    )
+  const exitInfo = overview?.exit_ip
+  const exitPrimaryValue = exitInfo?.ip
+    ? exitInfo.ip
+    : isRunning
+      ? `127.0.0.1:${overview?.engine.mixed_port ?? 17890}`
+      : t.stopped
+
+  const heroTags = useMemo(() => {
+    const out: { label: string; tone?: 'healthy' | 'info' | 'warning' | 'neutral' }[] = []
+    if (exitInfo?.asn_type) out.push({ label: exitInfo.asn_type, tone: 'neutral' })
+    if (exitInfo?.quality === 'ok') {
+      out.push({ label: isZh ? '质量 优' : 'Healthy', tone: 'healthy' })
+    } else if (exitInfo?.error) {
+      out.push({ label: isZh ? '离线 / 未探测' : 'Unprobed', tone: 'warning' })
+    }
+    if (activeProfile?.kind === 'paired_hub') {
+      out.push({ label: `FTL rev #${activeProfile.revision}`, tone: 'info' })
+    } else if (overview?.engine.version) {
+      out.push({ label: overview.engine.version, tone: 'info' })
+    }
+    return out
+  }, [exitInfo, activeProfile, overview?.engine.version, isZh])
+
+  const activeGroupObj = useMemo(
+    () => proxyGroups.find(g => g.name === selectedProxyGroup) ?? proxyGroups[0] ?? null,
+    [proxyGroups, selectedProxyGroup],
+  )
+
+  const sortedActiveGroupTargets = useMemo(() => {
+    if (!activeGroupObj) return []
+    const items = [...activeGroupObj.all]
+    if (!sortByDelay) return items
+    return items.sort((a, b) => {
+      const da = delayMap[a]
+      const db = delayMap[b]
+      const va = typeof da === 'number' ? da : Number.MAX_SAFE_INTEGER
+      const vb = typeof db === 'number' ? db : Number.MAX_SAFE_INTEGER
+      return va - vb
+    })
+  }, [activeGroupObj, sortByDelay, delayMap])
+
+  const quickSwitchGroupObj = useMemo(
+    () => (quickSwitchGroup ? proxyGroups.find(g => g.name === quickSwitchGroup) ?? null : null),
+    [proxyGroups, quickSwitchGroup],
+  )
+
+  const renderDenseTable = (rows: ConnectionRecord[]) => (
+    <div className="pilot-dense-table-wrap">
+      {rows.length === 0 ? (
+        <div className="dc-ck-empty">
+          {isZh ? '暂无活动流量记录（启动内核并发起请求后实时显示）' : 'No connections yet'}
+        </div>
+      ) : (
+        <table className="pilot-dense-table" data-testid="pilot-cockpit-conn-table">
+          <thead>
+            <tr>
+              <th>{t.colSource}</th>
+              <th>{t.colTarget}</th>
+              <th>{t.colProto}</th>
+              <th>{t.colExit}</th>
+              <th>{t.colDown}</th>
+              <th>{t.colUp}</th>
+              <th>{t.colDuration}</th>
+            </tr>
+          </thead>
+          <tbody>
+            {rows.slice(0, 40).map(row => (
+              <tr key={row.id}>
+                <td>
+                  <span className="pilot-proc-cell" title={row.process_name || 'loopback'}>
+                    <span className="pilot-proc-mono">
+                      {monogramOf(row.process_name || row.network || 'P')}
+                    </span>
+                    <span style={{ overflow: 'hidden', textOverflow: 'ellipsis' }}>
+                      {row.process_name || 'loopback'}
+                    </span>
+                  </span>
+                </td>
+                <td title={`${row.host}:${row.destination_port}`}>
+                  {row.host}
+                  {row.destination_port ? `:${row.destination_port}` : ''}
+                </td>
+                <td>{row.network || 'TCP'}</td>
+                <td>
+                  <span className="pilot-disp-text" data-disp={row.disposition} title={row.chains.join(' → ')}>
+                    {row.exit_node}
+                  </span>
+                </td>
+                <td>{formatCompactBytes(row.download_bytes)}</td>
+                <td>{formatCompactBytes(row.upload_bytes)}</td>
+                <td>{formatDurationShort(row.duration_secs)}</td>
+              </tr>
+            ))}
+          </tbody>
+        </table>
+      )}
+    </div>
+  )
 
   return (
     <AppShell
       layout={mapSkinToLayout(skin)}
       skinId={skin}
       motion="standard"
-      density="comfortable"
+      density="compact"
       themeMode={themeMode}
       brand={brand}
       headerActions={headerActions}
@@ -349,73 +633,686 @@ export function App() {
           </div>
         )}
 
+        {/* ==================== 009-D SINGLE-SCREEN 4-ROW 11-CARD BENTO COCKPIT ==================== */}
         {activeTab === 'dashboard' && (
-          <>
-            <div className="pilot-kpi-grid">
-              <MetricCard
-                label={t.kpiUpload}
-                value={formatUnitValue(overview?.telemetry.upload_bps ?? 0, 'bytes/s')}
-                source={`Total ${formatBytes(overview?.telemetry.upload_total_bytes ?? 0)}`}
+          <div className="pilot-bento" data-testid="pilot-bento-cockpit">
+            {/* ROW 1: Hero Status (6 cols) + Upload Sparkline (3 cols) + Download Sparkline (3 cols) */}
+            <div className="pilot-bento-row-1">
+              <HeroStatusCard
+                testId="cockpit-hero-card"
+                title={t.statusLabel}
+                icon={<Activity size={13} />}
+                statusLabel={
+                  isRunning
+                    ? t.running
+                    : overview?.engine.state === 'error'
+                      ? t.error
+                      : t.stopped
+                }
+                statusTone={
+                  isRunning
+                    ? 'healthy'
+                    : overview?.engine.state === 'error'
+                      ? 'critical'
+                      : 'unknown'
+                }
+                badgeText={exitInfo?.country_code ?? (isRunning ? 'OK' : '--')}
+                primaryValue={exitPrimaryValue}
+                tags={heroTags}
+                headerActions={
+                  <div className="pilot-exit-toggle" data-testid="exit-mode-toggle">
+                    <button
+                      type="button"
+                      data-active={(overview?.settings.exit_ip_mode ?? 'proxy') === 'proxy'}
+                      onClick={() => void handleRefreshExitIp('proxy')}
+                    >
+                      {t.exitProxy}
+                    </button>
+                    <button
+                      type="button"
+                      data-active={overview?.settings.exit_ip_mode === 'direct'}
+                      onClick={() => void handleRefreshExitIp('direct')}
+                    >
+                      {t.exitDirect}
+                    </button>
+                    <button
+                      type="button"
+                      aria-label="Probe exit IP"
+                      onClick={() => void handleRefreshExitIp()}
+                      disabled={probingExit}
+                    >
+                      <RefreshCw size={11} className={probingExit ? 'dc-ck-spin' : ''} />
+                    </button>
+                  </div>
+                }
+                metaItems={[
+                  {
+                    label: t.uptimeLabel,
+                    value: formatUptime(overview?.engine.uptime_secs ?? 0),
+                  },
+                  {
+                    label: t.orgLabel,
+                    value:
+                      exitInfo?.org ??
+                      (activeProfile
+                        ? `${activeProfile.name}${activeProfile.paired_hub ? ' · FTL Hub' : ''}`
+                        : '—'),
+                  },
+                ]}
+                primaryAction={
+                  <button
+                    type="button"
+                    className="pilot-power-btn"
+                    data-running={isRunning}
+                    data-testid="engine-toggle-btn"
+                    disabled={busy}
+                    title={isRunning ? t.stopped : t.running}
+                    aria-label={isRunning ? 'Stop proxy engine' : 'Start proxy engine'}
+                    onClick={() =>
+                      void runAction(async () => {
+                        if (isRunning) await pilotApi.stopEngine()
+                        else await pilotApi.startEngine()
+                      })
+                    }
+                  >
+                    {isRunning ? <Pause size={24} /> : <Play size={24} style={{ marginLeft: 2 }} />}
+                  </button>
+                }
               />
-              <MetricCard
-                label={t.kpiDownload}
-                value={formatUnitValue(overview?.telemetry.download_bps ?? 0, 'bytes/s')}
-                source={`Total ${formatBytes(overview?.telemetry.download_total_bytes ?? 0)}`}
+
+              <SparklineStatCard
+                testId="cockpit-upload-spark"
+                label={t.upload}
+                icon={<ArrowUp size={13} />}
+                peakLabel={`${t.peak} ${peakUp.num} ${peakUp.unit}`}
+                value={upSplit.num}
+                unit={upSplit.unit}
+                subtext={`${t.cumulative} ${formatCompactBytes(overview?.telemetry.upload_total_bytes ?? 0)}`}
+                points={uploadPoints}
+                color="#3b82f6"
               />
-              <MetricCard
-                label={t.kpiActiveConns}
-                value={String(overview?.telemetry.active_connections ?? 0)}
-                source={activeProfile ? `${activeProfile.name} (rev #${activeProfile.revision})` : t.noProfiles}
+
+              <SparklineStatCard
+                testId="cockpit-download-spark"
+                label={t.download}
+                icon={<ArrowDown size={13} />}
+                peakLabel={`${t.peak} ${peakDown.num} ${peakDown.unit}`}
+                value={downSplit.num}
+                unit={downSplit.unit}
+                subtext={`${t.cumulative} ${formatCompactBytes(overview?.telemetry.download_total_bytes ?? 0)}`}
+                points={downloadPoints}
+                color="#38bdf8"
               />
-              <MetricCard
-                label={t.kpiDispositions}
-                value={`P:${overview?.telemetry.totals.proxy_connections ?? 0} · D:${overview?.telemetry.totals.direct_connections ?? 0} · R:${overview?.telemetry.totals.reject_connections ?? 0}`}
-                source={
+            </div>
+
+            {/* ROW 2: Outbound Mode Segmented (6 cols) + System Proxy Toggle (3 cols) + TUN Toggle (3 cols) */}
+            <div className="pilot-bento-row-2">
+              <SegmentedControlBar
+                testId="routing-mode-switch"
+                label={t.outboundMode}
+                icon={<Route size={14} />}
+                value={overview?.settings.routing_mode ?? 'rule'}
+                disabled={busy}
+                options={[
+                  { id: 'rule', label: t.modeRule },
+                  { id: 'global', label: t.modeGlobal },
+                  { id: 'direct', label: t.modeDirect },
+                ]}
+                onChange={mode =>
+                  void runAction(async () => {
+                    await pilotApi.setRoutingMode(mode as 'rule' | 'global' | 'direct')
+                  })
+                }
+              />
+
+              <ControlToggleTile
+                testId="toggle-system-proxy"
+                label={t.sysProxyTitle}
+                subtext={
                   overview?.system_proxy.guarded_disabled
                     ? t.sysProxyGuarded
-                    : overview?.system_proxy.enabled_by_pilot
-                      ? t.sysProxyOn
-                      : t.sysProxyOff
+                    : `${t.sysProxyPort} ${overview?.settings.mixed_port ?? 17890}`
+                }
+                icon={<Network size={15} />}
+                checked={Boolean(overview?.system_proxy.enabled_by_pilot)}
+                disabled={busy || Boolean(overview?.system_proxy.guarded_disabled)}
+                onChange={next =>
+                  void runAction(async () => {
+                    await pilotApi.setSystemProxy(next)
+                  })
+                }
+              />
+
+              <ControlToggleTile
+                testId="toggle-tun"
+                label={t.tunTitle}
+                subtext={
+                  overview?.settings.tun_enabled
+                    ? t.tunRunning
+                    : overview?.tun_admin_available
+                      ? t.tunOff
+                      : t.tunAdminNeeded
+                }
+                icon={<Shield size={15} />}
+                checked={Boolean(overview?.settings.tun_enabled)}
+                disabled={busy}
+                onChange={next =>
+                  void runAction(async () => {
+                    await pilotApi.setTun(next)
+                  })
                 }
               />
             </div>
 
-            {wrapHud(
-              t.trafficChartTitle,
-              <>
-                <div className="pilot-panel-header" style={{ justifyContent: 'flex-end' }}>
-                  <div className="pilot-actions">
+            {/* ROW 3: 4 Equal-Width Telemetry & Control Cards */}
+            <div className="pilot-bento-row-3">
+              {/* 3A: LAN IP + nested Allow-LAN switch */}
+              <section className="dc-ck-card" data-testid="cockpit-lan-card">
+                <div className="dc-ck-card-head">
+                  <span className="dc-ck-card-title">
+                    <Wifi size={13} />
+                    <span>{t.lanIpTitle}</span>
+                  </span>
+                  <button
+                    type="button"
+                    className="dc-ck-icon-btn"
+                    title="Copy LAN IP"
+                    onClick={() => {
+                      const ip = overview?.lan_ip ?? '127.0.0.1'
+                      void navigator.clipboard?.writeText(ip).catch(() => {})
+                      setCopiedLan(true)
+                      window.setTimeout(() => setCopiedLan(false), 1500)
+                    }}
+                  >
+                    {copiedLan ? <Check size={13} /> : <Copy size={13} />}
+                  </button>
+                </div>
+                <div className="pilot-lan-ip">{overview?.lan_ip ?? '127.0.0.1'}</div>
+                <ControlToggleTile
+                  nested
+                  testId="toggle-allow-lan"
+                  label={t.lanProxyTitle}
+                  subtext={`${t.sysProxyPort} ${overview?.settings.mixed_port ?? 17890}`}
+                  icon={<Wifi size={14} />}
+                  checked={Boolean(overview?.settings.allow_lan)}
+                  disabled={busy}
+                  onChange={next =>
+                    void runAction(async () => {
+                      await pilotApi.setAllowLan(next)
+                    })
+                  }
+                />
+              </section>
+
+              {/* 3B: Active Profile + FTL Hub revision + Groups/Proxies/Rules 3-counters */}
+              <section className="dc-ck-card" data-testid="cockpit-profile-card">
+                <div className="dc-ck-card-head">
+                  <span className="dc-ck-card-title">
+                    <FileCode2 size={13} />
+                    <span>{t.profileCardTitle}</span>
+                  </span>
+                  <div style={{ display: 'inline-flex', gap: 4 }}>
+                    {activeProfile &&
+                      (activeProfile.kind === 'paired_hub' ||
+                        activeProfile.kind === 'clash_subscription_url') && (
+                        <button
+                          type="button"
+                          className="dc-ck-icon-btn"
+                          title={t.syncNow}
+                          disabled={busy}
+                          onClick={() =>
+                            void runAction(async () => {
+                              await pilotApi.syncProfile(activeProfile.id)
+                            }, t.syncNow)
+                          }
+                        >
+                          <RefreshCw size={12} />
+                        </button>
+                      )}
                     <button
                       type="button"
-                      className="pilot-btn small"
-                      disabled={busy || Boolean(overview?.system_proxy.guarded_disabled)}
-                      onClick={() =>
-                        void runAction(async () => {
-                          await pilotApi.setSystemProxy(!overview?.system_proxy.enabled_by_pilot)
-                        })
-                      }
+                      className="dc-ck-icon-btn"
+                      aria-label={t.navProfiles}
+                      onClick={() => setActiveTab('profiles')}
                     >
-                      <Shield size={13} />
-                      {overview?.system_proxy.guarded_disabled
-                        ? t.sysProxyGuarded
-                        : overview?.system_proxy.enabled_by_pilot
-                          ? t.sysProxyOn
-                          : t.sysProxyOff}
+                      <ChevronRight size={14} />
                     </button>
                   </div>
                 </div>
-                <TimeSeriesChart
-                  title={skin === 'flight-hud' ? '' : t.trafficChartTitle}
-                  height={210}
-                  series={chartSeries}
-                  locale={locale}
-                  emptyTitle={isZh ? '等待代理流量采样…' : 'Waiting for traffic samples…'}
-                  tableToggleLabel={isZh ? '列表视图' : 'Table'}
-                  chartToggleLabel={isZh ? '图表视图' : 'Chart'}
-                />
-              </>,
-            )}
+                <div className="pilot-profile-main">
+                  <span className="pilot-profile-name" title={activeProfile?.name ?? t.noProfiles}>
+                    {activeProfile?.name ?? '—'}
+                  </span>
+                </div>
+                <div className="pilot-profile-sub">
+                  <span>{formatRelativeAge(activeProfile?.updated_at ?? 0, isZh)}</span>
+                  <span>
+                    {activeProfile?.kind === 'paired_hub'
+                      ? `${t.profileKindPaired} #${activeProfile.revision}`
+                      : activeProfile?.kind === 'clash_subscription_url'
+                        ? t.profileKindRemote
+                        : activeProfile?.kind === 'direct_uri'
+                          ? t.profileKindUri
+                          : t.profileKindLocal}
+                  </span>
+                </div>
+                <div className="pilot-profile-stats">
+                  <div className="pilot-profile-stat">
+                    <strong>{activeProfile?.group_count ?? proxyGroups.length}</strong>
+                    <span>{t.profileGroups}</span>
+                  </div>
+                  <div className="pilot-profile-stat">
+                    <strong>{activeProfile?.proxy_count ?? 0}</strong>
+                    <span>{t.profileProxies}</span>
+                  </div>
+                  <div className="pilot-profile-stat">
+                    <strong>{activeProfile?.rule_count ?? 0}</strong>
+                    <span>{t.profileRules}</span>
+                  </div>
+                </div>
+              </section>
 
+              {/* 3C: Service Health Probes (Google / GitHub / FTL Hub or Cloudflare) */}
+              <ServiceProbeCard
+                testId="cockpit-service-probes"
+                title={t.serviceStatusTitle}
+                icon={<ShieldCheck size={13} />}
+                items={serviceProbeItems}
+                refreshing={probingServices}
+                onRefresh={() => void handleRefreshProbes()}
+              />
+
+              {/* 3D: Dual Memory Split (App RSS + Mihomo Core RSS) + FTL P/D/R footer */}
+              <SplitResourceCard
+                testId="cockpit-memory-card"
+                title={t.memoryTitle}
+                icon={<Cpu size={13} />}
+                totalLabel={formatMb(overview?.memory.total_bytes ?? 0)}
+                onHeaderAction={() => setActiveTab('tools')}
+                segments={[
+                  {
+                    id: 'app',
+                    label: t.memoryApp,
+                    valueText: formatMb(overview?.memory.app_bytes ?? 0),
+                    value: overview?.memory.app_bytes ?? 1,
+                    color: '#3b82f6',
+                  },
+                  {
+                    id: 'core',
+                    label: t.memoryCore,
+                    valueText: formatMb(overview?.memory.core_bytes ?? 0),
+                    value: overview?.memory.core_bytes ?? 0,
+                    color: '#1e40af',
+                  },
+                ]}
+                footer={
+                  <span>
+                    P:{overview?.telemetry.totals.proxy_connections ?? 0} · D:
+                    {overview?.telemetry.totals.direct_connections ?? 0} · R:
+                    {overview?.telemetry.totals.reject_connections ?? 0}
+                  </span>
+                }
+              />
+            </div>
+
+            {/* ROW 4: 4-Tab Live Activity & Inline 2D/3D GeoMap (8 cols) + Strategy Groups Mini-Grid (4 cols) */}
+            <div className="pilot-bento-row-4">
+              <section className="dc-ck-card pilot-activity-card" data-tab={activityTab} data-testid="cockpit-activity-panel">
+                <div className="pilot-activity-bar">
+                  <div className="pilot-activity-tabs" role="tablist">
+                    <button
+                      type="button"
+                      role="tab"
+                      className="pilot-tab-pill"
+                      data-active={activityTab === 'live'}
+                      data-testid="activity-tab-live"
+                      onClick={() => setActivityTab('live')}
+                    >
+                      <span className="pilot-tab-count">{overview?.telemetry.active_connections ?? 0}</span>
+                      <span>{t.tabLiveConns}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      className="pilot-tab-pill"
+                      data-active={activityTab === 'recent'}
+                      data-testid="activity-tab-recent"
+                      onClick={() => setActivityTab('recent')}
+                    >
+                      <span className="pilot-tab-count">{overview?.telemetry.total_requests ?? 0}</span>
+                      <span>{t.tabRecentReqs}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      className="pilot-tab-pill"
+                      data-active={activityTab === 'dns'}
+                      data-testid="activity-tab-dns"
+                      onClick={() => setActivityTab('dns')}
+                    >
+                      <span className="pilot-tab-count">{overview?.telemetry.dns_queries_total ?? 0}</span>
+                      <span>{t.tabDnsQueries}</span>
+                    </button>
+                    <button
+                      type="button"
+                      role="tab"
+                      className="pilot-tab-pill"
+                      data-active={activityTab === 'map'}
+                      data-testid="activity-tab-map"
+                      onClick={() => setActivityTab('map')}
+                    >
+                      <Globe2 size={12} />
+                      <span>{t.tabGeoMap}</span>
+                    </button>
+                  </div>
+
+                  <div className="pilot-proto-chips">
+                    <span className="pilot-proto-chip">
+                      TCP {overview?.telemetry.tcp_connections ?? 0}
+                    </span>
+                    <span className="pilot-proto-chip">
+                      UDP {overview?.telemetry.udp_connections ?? 0}
+                    </span>
+                  </div>
+                </div>
+
+                {activityTab === 'live' && renderDenseTable(liveConnections)}
+                {activityTab === 'recent' && renderDenseTable(recentRequests)}
+                {activityTab === 'dns' && (
+                  <div className="pilot-dense-table-wrap">
+                    {(overview?.telemetry.dns_queries.length ?? 0) === 0 ? (
+                      <div className="dc-ck-empty">
+                        {isZh
+                          ? '暂无 DNS 查询记录（可在设置中开启 DNS 查询捕获）'
+                          : 'No DNS queries captured yet (enable DNS capture in Settings)'}
+                      </div>
+                    ) : (
+                      <table className="pilot-dense-table">
+                        <thead>
+                          <tr>
+                            <th>Time</th>
+                            <th>Domain</th>
+                            <th>Type</th>
+                            <th>Answer</th>
+                            <th>Source</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {(overview?.telemetry.dns_queries ?? []).slice(0, 40).map(q => (
+                            <tr key={q.id}>
+                              <td>{formatTime(q.ts)}</td>
+                              <td>{q.domain}</td>
+                              <td>{q.qtype}</td>
+                              <td>{q.answer}</td>
+                              <td>{q.source}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
+                    )}
+                  </div>
+                )}
+                {activityTab === 'map' && (
+                  <div className="pilot-inline-map-wrap" data-testid="cockpit-inline-geomap">
+                    <GeoFlowMap
+                      title=""
+                      nodes={geoNodes}
+                      arcs={geoArcs}
+                      motion="standard"
+                      height={198}
+                      pacificLabel={isZh ? '2D 太平洋' : '2D Pacific'}
+                      globalLabel={isZh ? '2D 全球' : '2D Global'}
+                      globeLabel={isZh ? '3D 地球' : '3D Globe'}
+                      solarLabels={
+                        isZh
+                          ? { toggle: '实时光照', day: '白昼', twilight: '晨昏', night: '夜间', localTime: '当地时间' }
+                          : { toggle: 'Solar', day: 'DAY', twilight: 'TWILIGHT', night: 'NIGHT', localTime: 'LOCAL' }
+                      }
+                      listToggleLabel={isZh ? '列表' : 'Table'}
+                      mapToggleLabel={isZh ? '地图' : 'Map'}
+                    />
+                  </div>
+                )}
+              </section>
+
+              {/* Row 4B: Strategy Group Mini-Grid + Inline Fast-Switch Popover */}
+              <div className="pilot-groups-wrapper">
+                <StrategyGroupMiniGrid
+                  testId="cockpit-strategy-groups"
+                  title={t.strategyGroupsTitle}
+                  count={proxyGroups.length}
+                  icon={<Layers size={13} />}
+                  items={strategyMiniItems}
+                  emptyText={t.noProfiles}
+                  onHeaderAction={() => setActiveTab('proxies')}
+                  onSelectItem={groupName =>
+                    setQuickSwitchGroup(prev => (prev === groupName ? null : groupName))
+                  }
+                />
+
+                {quickSwitchGroupObj && (
+                  <div className="pilot-quick-popover" data-testid="cockpit-group-popover">
+                    <div className="dc-ck-card-head">
+                      <span className="dc-ck-card-title">
+                        <Layers size={13} />
+                        <span>{quickSwitchGroupObj.name}</span>
+                        {quickSwitchGroupObj.logical_slot && (
+                          <span className="dc-ck-slot-tag">{quickSwitchGroupObj.logical_slot}</span>
+                        )}
+                      </span>
+                      <button
+                        type="button"
+                        className="dc-ck-icon-btn"
+                        aria-label={t.close}
+                        onClick={() => setQuickSwitchGroup(null)}
+                      >
+                        <X size={14} />
+                      </button>
+                    </div>
+                    <div className="pilot-quick-list">
+                      {quickSwitchGroupObj.all.map(target => {
+                        const sel = quickSwitchGroupObj.now === target
+                        const d = delayMap[target]
+                        return (
+                          <button
+                            key={target}
+                            type="button"
+                            className="pilot-quick-opt"
+                            data-selected={sel}
+                            onClick={() =>
+                              void runAction(
+                                async () => {
+                                  await pilotApi.selectProxy(quickSwitchGroupObj.name, target)
+                                  setQuickSwitchGroup(null)
+                                },
+                                `${quickSwitchGroupObj.name} → ${target}`,
+                              )
+                            }
+                          >
+                            <span title={target}>{target}</span>
+                            {typeof d === 'number' ? (
+                              <span className={d < 200 ? 'pilot-delay-ok' : 'pilot-delay-slow'}>
+                                {d}ms
+                              </span>
+                            ) : sel ? (
+                              <Check size={12} />
+                            ) : null}
+                          </button>
+                        )
+                      })}
+                    </div>
+                  </div>
+                )}
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* ==================== D06 HIGH-DENSITY PROXIES PAGE (FlClash Parity) ==================== */}
+        {activeTab === 'proxies' && (
+          <div className="pilot-page" data-testid="pilot-proxies-dense">
+            <div className="pilot-panel">
+              <div className="pilot-panel-header">
+                <div className="pilot-group-pillbar" role="tablist" data-testid="proxy-group-pills">
+                  {proxyGroups.map(g => (
+                    <button
+                      key={g.name}
+                      type="button"
+                      role="tab"
+                      className="pilot-group-tab"
+                      data-active={activeGroupObj?.name === g.name}
+                      onClick={() => setSelectedProxyGroup(g.name)}
+                    >
+                      <span>{g.name}</span>
+                      {g.logical_slot && (
+                        <span style={{ fontSize: '0.68rem', opacity: 0.8 }}>{g.logical_slot}</span>
+                      )}
+                    </button>
+                  ))}
+                </div>
+
+                <div className="pilot-actions">
+                  {activeProfile?.group_naming_preset && (
+                    <StatusBadge status="info" label={activeProfile.group_naming_preset} />
+                  )}
+                  <button
+                    type="button"
+                    className="pilot-btn small"
+                    onClick={() => setSortByDelay(prev => !prev)}
+                    data-testid="proxies-sort-btn"
+                  >
+                    <ArrowUpDown size={12} />
+                    {sortByDelay ? t.sortByDelay : t.sortByDefault}
+                  </button>
+                  <button
+                    type="button"
+                    className="pilot-btn small primary"
+                    disabled={!isRunning || !activeGroupObj || batchTesting}
+                    data-testid="proxies-batch-delay-btn"
+                    onClick={() => {
+                      if (!activeGroupObj) return
+                      setBatchTesting(true)
+                      const nextTesting: Record<string, 'testing'> = {}
+                      for (const name of activeGroupObj.all) {
+                        if (name !== 'DIRECT' && name !== 'REJECT') nextTesting[name] = 'testing'
+                      }
+                      setDelayMap(prev => ({ ...prev, ...nextTesting }))
+                      void pilotApi
+                        .batchTestDelays(activeGroupObj.name)
+                        .then(res => {
+                          setDelayMap(prev => {
+                            const merged = { ...prev }
+                            for (const [k, v] of Object.entries(res)) {
+                              merged[k] = typeof v === 'number' ? v : 'err'
+                            }
+                            return merged
+                          })
+                        })
+                        .finally(() => setBatchTesting(false))
+                    }}
+                  >
+                    <Zap size={12} /> {t.batchTestDelay}
+                  </button>
+                </div>
+              </div>
+
+              {!activeGroupObj ? (
+                <EmptyState title={t.noProfiles} />
+              ) : (
+                <div className="pilot-proxy-dense-grid" data-testid="proxy-dense-grid">
+                  {sortedActiveGroupTargets.map(target => {
+                    const selected = activeGroupObj.now === target
+                    const nodeMeta = proxyByName.get(target)
+                    const protoLabel = nodeMeta
+                      ? nodeMeta.all.length > 0 && nodeMeta.now
+                        ? `${nodeMeta.proxy_type}(${nodeMeta.now})`
+                        : nodeMeta.proxy_type
+                      : target === 'DIRECT'
+                        ? 'Direct'
+                        : target === 'REJECT'
+                          ? 'Reject'
+                          : 'Proxy'
+                    const d = delayMap[target]
+                    return (
+                      <button
+                        key={target}
+                        type="button"
+                        className="pilot-proxy-node-card"
+                        data-selected={selected}
+                        onClick={() =>
+                          void runAction(
+                            async () => {
+                              await pilotApi.selectProxy(activeGroupObj.name, target)
+                            },
+                            `${activeGroupObj.name} → ${target}`,
+                          )
+                        }
+                      >
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'flex-start', gap: 8 }}>
+                          <strong style={{ fontSize: '0.88rem', lineHeight: 1.25, wordBreak: 'break-word' }}>
+                            {target}
+                          </strong>
+                          {selected && (
+                            <span className="pilot-node-check" aria-label="Selected">
+                              <Check size={12} />
+                            </span>
+                          )}
+                        </div>
+                        <div style={{ fontSize: '0.76rem', color: 'var(--dc-muted)', overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
+                          {protoLabel}
+                        </div>
+                        <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.76rem' }}>
+                          <span
+                            className={
+                              d === 'err'
+                                ? 'pilot-delay-err'
+                                : typeof d === 'number'
+                                  ? d < 200
+                                    ? 'pilot-delay-ok'
+                                    : 'pilot-delay-slow'
+                                  : ''
+                            }
+                          >
+                            {d === 'testing'
+                              ? '…'
+                              : d === 'err'
+                                ? isZh
+                                  ? '失败'
+                                  : 'Fail'
+                                : typeof d === 'number'
+                                  ? `${d} ms`
+                                  : '—'}
+                          </span>
+                          {isRunning && target !== 'DIRECT' && target !== 'REJECT' && (
+                            <span
+                              role="button"
+                              tabIndex={0}
+                              onClick={e => {
+                                e.stopPropagation()
+                                setDelayMap(prev => ({ ...prev, [target]: 'testing' }))
+                                void pilotApi
+                                  .testDelay(target)
+                                  .then(ms => setDelayMap(prev => ({ ...prev, [target]: ms })))
+                                  .catch(() => setDelayMap(prev => ({ ...prev, [target]: 'err' })))
+                              }}
+                              style={{ opacity: 0.78, cursor: 'pointer', display: 'inline-flex', alignItems: 'center', gap: 2 }}
+                            >
+                              <Zap size={11} /> {t.testDelay}
+                            </span>
+                          )}
+                        </div>
+                      </button>
+                    )
+                  })}
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ==================== REQUESTS & FULL GEOMAP PAGE ==================== */}
+        {activeTab === 'connections' && (
+          <>
             <GeoFlowMap
               title={t.geoMapTitle}
               subtitle={t.geoMapSubtitle}
@@ -435,120 +1332,6 @@ export function App() {
               listToggleLabel={isZh ? '列表视图' : 'Table view'}
               mapToggleLabel={isZh ? '地图视图' : 'Map view'}
               legend={[
-                { label: isZh ? 'PROXY 代理流向（经由 Outpost）' : 'PROXY Traffic (via Outpost)', kind: 'solid', status: 'healthy' },
-                { label: isZh ? 'DIRECT 客户端直连流向' : 'DIRECT Local Bypass', kind: 'target', status: 'info' },
-              ]}
-            />
-          </>
-        )}
-
-        {activeTab === 'proxies' && (
-          <div className="pilot-page">
-            <div className="pilot-panel">
-              <div className="pilot-panel-header">
-                <h3 className="pilot-panel-title">
-                  <Layers size={16} /> {t.proxiesTitle}
-                </h3>
-                {activeProfile?.group_naming_preset && (
-                  <StatusBadge status="info" label={`preset: ${activeProfile.group_naming_preset}`} />
-                )}
-              </div>
-              <p style={{ margin: 0, fontSize: '0.84rem', opacity: 0.78 }}>{t.proxiesHint}</p>
-            </div>
-
-            {proxyGroups.length === 0 ? (
-              <EmptyState title={t.noProfiles} />
-            ) : (
-              proxyGroups.map(group => (
-                <section key={group.name} className="pilot-panel" data-testid={`proxy-group-${group.logical_slot ?? group.name}`}>
-                  <div className="pilot-panel-header">
-                    <h4 className="pilot-panel-title">
-                      {group.name}
-                      {group.logical_slot && (
-                        <span className="pilot-brand-badge">slot:{group.logical_slot}</span>
-                      )}
-                    </h4>
-                    <span style={{ fontSize: '0.82rem', opacity: 0.78 }}>
-                      {group.proxy_type} · {isZh ? '当前选择' : 'Selected'}: <strong>{group.now ?? '—'}</strong>
-                    </span>
-                  </div>
-                  <div className="pilot-proxy-grid">
-                    {group.all.map(target => {
-                      const d = delayMap[target]
-                      return (
-                        <button
-                          key={target}
-                          type="button"
-                          className="pilot-proxy-card"
-                          data-selected={group.now === target}
-                          onClick={() =>
-                            void runAction(
-                              async () => {
-                                await pilotApi.selectProxy(group.name, target)
-                              },
-                              `${group.name} → ${target}`,
-                            )
-                          }
-                        >
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 6 }}>
-                            <strong style={{ fontSize: '0.85rem', overflow: 'hidden', textOverflow: 'ellipsis' }}>
-                              {target}
-                            </strong>
-                            {group.now === target && <StatusBadge status="healthy" label="✓" />}
-                          </div>
-                          <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', fontSize: '0.76rem', opacity: 0.78 }}>
-                            <span>
-                              {d === 'testing' ? '…' : d === 'err' ? 'timeout' : typeof d === 'number' ? `${d} ms` : '—'}
-                            </span>
-                            {isRunning && target !== 'DIRECT' && target !== 'REJECT' && (
-                              <span
-                                role="button"
-                                tabIndex={0}
-                                onClick={e => {
-                                  e.stopPropagation()
-                                  setDelayMap(prev => ({ ...prev, [target]: 'testing' }))
-                                  void pilotApi
-                                    .testDelay(target)
-                                    .then(ms => setDelayMap(prev => ({ ...prev, [target]: ms })))
-                                    .catch(() => setDelayMap(prev => ({ ...prev, [target]: 'err' })))
-                                }}
-                                style={{ textDecoration: 'underline', cursor: 'pointer' }}
-                              >
-                                <Zap size={11} /> {t.testDelay}
-                              </span>
-                            )}
-                          </div>
-                        </button>
-                      )
-                    })}
-                  </div>
-                </section>
-              ))
-            )}
-          </div>
-        )}
-
-        {activeTab === 'connections' && (
-          <>
-            <GeoFlowMap
-              title={t.geoMapTitle}
-              subtitle={t.geoMapSubtitle}
-              notice={t.geoMapNotice}
-              nodes={geoNodes}
-              arcs={geoArcs}
-              motion="standard"
-              height={340}
-              pacificLabel={isZh ? '2D 太平洋' : '2D Pacific'}
-              globalLabel={isZh ? '2D 全球' : '2D Global'}
-              globeLabel={isZh ? '3D 地球' : '3D Globe'}
-              solarLabels={
-                isZh
-                  ? { toggle: '实时光照', day: '白昼', twilight: '晨昏', night: '夜间', localTime: '当地时间' }
-                  : { toggle: 'Solar', day: 'DAY', twilight: 'TWILIGHT', night: 'NIGHT', localTime: 'LOCAL' }
-              }
-              listToggleLabel={isZh ? '列表视图' : 'Table view'}
-              mapToggleLabel={isZh ? '地图视图' : 'Map view'}
-              legend={[
                 { label: isZh ? 'PROXY 代理流向' : 'PROXY Flow', kind: 'solid', status: 'healthy' },
                 { label: isZh ? 'DIRECT 客户端直连' : 'DIRECT Local', kind: 'target', status: 'info' },
               ]}
@@ -556,45 +1339,73 @@ export function App() {
             <section className="pilot-panel">
               <div className="pilot-panel-header">
                 <h3 className="pilot-panel-title">
-                  <Globe2 size={16} /> {t.connectionsTitle} ({overview?.telemetry.connections.length ?? 0})
+                  <Clock size={15} /> {t.connectionsTitle} ({filteredRequests.length})
                 </h3>
-                <button
-                  type="button"
-                  className="pilot-btn small danger"
-                  disabled={!isRunning}
-                  onClick={() => void runAction(async () => { await pilotApi.closeAllConnections() })}
-                >
-                  {t.closeAll}
-                </button>
+                <div className="pilot-actions">
+                  <input
+                    type="search"
+                    value={reqSearch}
+                    onChange={e => setReqSearch(e.target.value)}
+                    placeholder={isZh ? '筛选域名 / 进程 / 节点…' : 'Filter host / process / exit…'}
+                    style={{
+                      padding: '5px 9px',
+                      borderRadius: 8,
+                      border: '1px solid var(--dc-border)',
+                      background: 'var(--dc-canvas)',
+                      color: 'var(--dc-ink)',
+                      fontSize: '0.78rem',
+                    }}
+                  />
+                  <div className="pilot-segmented">
+                    {(['ALL', 'PROXY', 'DIRECT', 'REJECT'] as const).map(f => (
+                      <button
+                        key={f}
+                        type="button"
+                        data-active={dispFilter === f}
+                        onClick={() => setDispFilter(f)}
+                      >
+                        {f}
+                      </button>
+                    ))}
+                  </div>
+                  <button
+                    type="button"
+                    className="pilot-btn small danger"
+                    disabled={!isRunning}
+                    onClick={() => void runAction(async () => { await pilotApi.closeAllConnections() })}
+                  >
+                    {t.closeAll}
+                  </button>
+                </div>
               </div>
               <DataTable<ConnectionRecord>
                 columns={connColumns}
-                rows={overview?.telemetry.connections ?? []}
+                rows={filteredRequests}
                 getRowId={row => row.id}
                 density="compact"
-                pageSize={12}
+                pageSize={15}
                 emptyTitle={isZh ? '暂无客户端连接记录' : 'No client connections recorded yet'}
               />
             </section>
           </>
         )}
 
+        {/* ==================== PROFILES & NATIVE PAIRING PAGE ==================== */}
         {activeTab === 'profiles' && (
           <div className="pilot-page">
             <div className="pilot-two-col">
-              {/* Native Pairing v1 Wizard */}
               <section className="pilot-panel" data-testid="native-pairing-wizard">
                 <h3 className="pilot-panel-title">
-                  <Shield size={16} /> {t.pairSectionTitle}
+                  <Shield size={15} /> {t.pairSectionTitle}
                 </h3>
-                <p style={{ margin: 0, fontSize: '0.82rem', opacity: 0.78 }}>{t.pairSectionHint}</p>
+                <p style={{ margin: 0, fontSize: '0.8rem', opacity: 0.78 }}>{t.pairSectionHint}</p>
                 <div className="pilot-form">
                   <label className="pilot-field">
                     <span>{t.pairInputLabel}</span>
                     <textarea
                       value={pairInput}
                       onChange={e => setPairInput(e.target.value)}
-                      placeholder="https://hub.example.com/pair#...  OR  { &quot;type&quot;: &quot;pilot_pairing_bundle&quot;, ... }"
+                      placeholder='https://hub.example.com/pair#...  OR  { "type": "pilot_pairing_bundle", ... }'
                       data-testid="pair-input"
                     />
                   </label>
@@ -627,11 +1438,11 @@ export function App() {
                 {(overview?.pending_pairings ?? []).map(p => (
                   <div key={p.pending_id} className="pilot-code-callout" data-testid="pending-pairing-card">
                     <strong>{t.pairPendingTitle}</strong>
-                    <div style={{ fontSize: '0.82rem' }}>{t.pairCompareHint}</div>
+                    <div style={{ fontSize: '0.8rem' }}>{t.pairCompareHint}</div>
                     <div className="pilot-compare-code" data-testid="pending-comparison-code">
                       {p.comparison_code}
                     </div>
-                    <div style={{ fontSize: '0.78rem', opacity: 0.85 }}>
+                    <div style={{ fontSize: '0.76rem', opacity: 0.85 }}>
                       Hub: <code>{p.hub_origin}</code> ({p.hub_key_fingerprint}) · Device:{' '}
                       <code>{p.device_key_fingerprint}</code> · {p.scope_count} endpoints
                     </div>
@@ -671,10 +1482,9 @@ export function App() {
                 ))}
               </section>
 
-              {/* Standard Clash / Direct URI / YAML Importer */}
               <section className="pilot-panel" data-testid="standard-import-panel">
                 <h3 className="pilot-panel-title">
-                  <Link2 size={16} /> {t.importSectionTitle}
+                  <Link2 size={15} /> {t.importSectionTitle}
                 </h3>
                 <div className="pilot-segmented">
                   <button type="button" data-active={importMode === 'url'} onClick={() => setImportMode('url')}>
@@ -733,7 +1543,6 @@ export function App() {
               </section>
             </div>
 
-            {/* Saved Multi-Hub & Subscription Profiles */}
             <section className="pilot-panel" data-testid="saved-profiles-panel">
               <h3 className="pilot-panel-title">
                 {t.savedProfilesTitle} ({overview?.profiles.length ?? 0})
@@ -741,14 +1550,14 @@ export function App() {
               {(overview?.profiles.length ?? 0) === 0 ? (
                 <EmptyState title={t.noProfiles} />
               ) : (
-                <div style={{ display: 'grid', gap: 10 }}>
+                <div style={{ display: 'grid', gap: 8 }}>
                   {overview!.profiles.map(p => (
                     <div
                       key={p.id}
                       style={{
                         border: '1px solid var(--dc-border)',
                         borderRadius: 10,
-                        padding: '12px 14px',
+                        padding: '10px 12px',
                         display: 'flex',
                         flexWrap: 'wrap',
                         justifyContent: 'space-between',
@@ -756,7 +1565,7 @@ export function App() {
                         gap: 10,
                       }}
                     >
-                      <div style={{ display: 'grid', gap: 4 }}>
+                      <div style={{ display: 'grid', gap: 3 }}>
                         <div className="pilot-actions">
                           <strong>{p.name}</strong>
                           <StatusBadge status={p.active ? 'healthy' : 'info'} label={p.active ? t.activeBadge : p.kind} />
@@ -765,9 +1574,9 @@ export function App() {
                             <span className="pilot-brand-badge">{p.group_naming_preset}</span>
                           )}
                         </div>
-                        <div style={{ fontSize: '0.78rem', opacity: 0.78 }}>
-                          {p.proxy_count} proxies · {p.group_count} groups
-                          {p.paired_hub ? ` · Hub ${p.paired_hub.hub_origin} (${p.paired_hub.hub_key_fingerprint})` : ''}
+                        <div style={{ fontSize: '0.76rem', opacity: 0.78 }}>
+                          {p.group_count} {t.profileGroups} · {p.proxy_count} {t.profileProxies} · {p.rule_count} {t.profileRules}
+                          {p.paired_hub ? ` · Hub ${p.paired_hub.hub_origin}` : ''}
                         </div>
                       </div>
                       <div className="pilot-actions">
@@ -812,24 +1621,52 @@ export function App() {
           </div>
         )}
 
-        {activeTab === 'logs' && (
+        {/* ==================== TOOLS & LOGS PAGE ==================== */}
+        {activeTab === 'tools' && (
           <section className="pilot-panel">
             <div className="pilot-panel-header">
               <h3 className="pilot-panel-title">
-                <ScrollText size={16} /> {t.logsTitle}
+                <ScrollText size={15} /> {t.logsTitle}
               </h3>
-              <button
-                type="button"
-                className="pilot-btn small"
-                onClick={() => void runAction(async () => { await pilotApi.clearLogs() })}
-              >
-                {t.clearLogs}
-              </button>
+              <div className="pilot-actions">
+                <button
+                  type="button"
+                  className="pilot-btn small"
+                  onClick={() => void handleRefreshExitIp()}
+                  disabled={probingExit}
+                >
+                  <RefreshCw size={12} /> {isZh ? '探测出口 IP' : 'Probe Exit IP'}
+                </button>
+                <button
+                  type="button"
+                  className="pilot-btn small"
+                  onClick={() => void handleRefreshProbes()}
+                  disabled={probingServices}
+                >
+                  <ShieldCheck size={12} /> {isZh ? '探测服务连通性' : 'Probe Services'}
+                </button>
+                <button
+                  type="button"
+                  className="pilot-btn small"
+                  onClick={() => void runAction(async () => { await pilotApi.clearLogs() })}
+                >
+                  {t.clearLogs}
+                </button>
+              </div>
             </div>
             <div className="pilot-kpi-grid">
               <MetricCard label="License" value={overview?.license ?? 'GPL-3.0-only'} source="ADR-0011 Route 4" />
               <MetricCard label="Secret Storage" value={overview?.storage_backend ?? '—'} source={overview?.data_dir ?? ''} />
-              <MetricCard label="Engine" value={overview?.engine.version ?? overview?.engine.state ?? 'stopped'} source={overview?.engine.controller_addr ?? 'loopback only'} />
+              <MetricCard
+                label="Engine & Memory"
+                value={formatMb(overview?.memory.total_bytes ?? 0)}
+                source={`${overview?.engine.version ?? overview?.engine.state ?? 'stopped'} · LAN ${overview?.lan_ip ?? '127.0.0.1'}`}
+              />
+              <MetricCard
+                label="TUN Privilege"
+                value={overview?.tun_admin_available ? 'Admin OK' : 'Standard User'}
+                source="009-E Wintun Elevation Planned"
+              />
             </div>
             <div className="pilot-log-list" data-testid="pilot-log-list">
               {logs.map((l, idx) => (
@@ -844,10 +1681,11 @@ export function App() {
           </section>
         )}
 
+        {/* ==================== SETTINGS PAGE ==================== */}
         {activeTab === 'settings' && settingsDraft && (
           <section className="pilot-panel" data-testid="pilot-settings-panel">
             <h3 className="pilot-panel-title">
-              <Settings size={16} /> {t.settingsTitle}
+              <Settings size={15} /> {t.settingsTitle}
             </h3>
             <div className="pilot-two-col">
               <div className="pilot-form">
@@ -928,6 +1766,22 @@ export function App() {
                     }
                     placeholder="C:\...\mihomo.exe"
                   />
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.allow_lan}
+                    onChange={e => setSettingsDraft({ ...settingsDraft, allow_lan: e.target.checked })}
+                  />
+                  <span>{t.allowLanLabel}</span>
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.dns_capture}
+                    onChange={e => setSettingsDraft({ ...settingsDraft, dns_capture: e.target.checked })}
+                  />
+                  <span>{t.dnsCaptureLabel}</span>
                 </label>
                 <div className="pilot-actions">
                   <button

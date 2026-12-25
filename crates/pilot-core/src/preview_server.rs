@@ -76,11 +76,27 @@ struct DelayReq {
     proxy_name: String,
 }
 
+#[derive(Deserialize)]
+struct GroupDelayReq {
+    group_name: String,
+}
+
+#[derive(Deserialize)]
+struct BoolToggleReq {
+    enabled: bool,
+}
+
+#[derive(Deserialize)]
+struct ExitIpReq {
+    #[serde(default)]
+    mode: Option<String>,
+}
+
 pub async fn serve(core: PilotCore, bind: SocketAddr, static_dir: Option<PathBuf>) -> Result<()> {
-    // Background telemetry poller every 1.5s while running.
+    // Background telemetry poller every 1s while running (for smooth 1s sparkline resolution).
     let poller = core.clone();
     tokio::spawn(async move {
-        let mut tick = tokio::time::interval(std::time::Duration::from_millis(1500));
+        let mut tick = tokio::time::interval(std::time::Duration::from_millis(1000));
         loop {
             tick.tick().await;
             let _ = poller.poll_telemetry_once().await;
@@ -93,12 +109,18 @@ pub async fn serve(core: PilotCore, bind: SocketAddr, static_dir: Option<PathBuf
         .route("/api/logs", get(get_logs).delete(clear_logs))
         .route("/api/settings", put(put_settings))
         .route("/api/mode", put(put_mode))
+        .route("/api/allow-lan", put(put_allow_lan))
+        .route("/api/tun", put(put_tun))
+        .route("/api/dns-capture", put(put_dns_capture))
+        .route("/api/exit-ip/refresh", post(post_refresh_exit_ip))
+        .route("/api/probes/refresh", post(post_refresh_probes))
         .route("/api/engine/start", post(post_start))
         .route("/api/engine/stop", post(post_stop))
         .route("/api/system-proxy", put(put_sys_proxy))
         .route("/api/proxies", get(get_proxies))
         .route("/api/proxies/select", post(post_select_proxy))
         .route("/api/proxies/delay", post(post_delay))
+        .route("/api/proxies/batch-delay", post(post_batch_delay))
         .route("/api/connections", delete(del_all_conns))
         .route("/api/connections/{id}", delete(del_one_conn))
         .route("/api/pairing/begin", post(post_pair_begin))
@@ -154,6 +176,57 @@ async fn put_settings(State(st): State<BridgeState>, Json(body): Json<PilotSetti
 async fn put_mode(State(st): State<BridgeState>, Json(body): Json<ModeReq>) -> Response {
     match st.core.set_routing_mode(&body.mode).await {
         Ok(s) => ok_json(s),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn put_allow_lan(State(st): State<BridgeState>, Json(body): Json<BoolToggleReq>) -> Response {
+    match st.core.set_allow_lan(body.enabled).await {
+        Ok(s) => ok_json(s),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn put_tun(State(st): State<BridgeState>, Json(body): Json<BoolToggleReq>) -> Response {
+    match st.core.set_tun(body.enabled).await {
+        Ok(s) => ok_json(s),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn put_dns_capture(
+    State(st): State<BridgeState>,
+    Json(body): Json<BoolToggleReq>,
+) -> Response {
+    match st.core.set_dns_capture(body.enabled).await {
+        Ok(s) => ok_json(s),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn post_refresh_exit_ip(
+    State(st): State<BridgeState>,
+    Json(body): Json<ExitIpReq>,
+) -> Response {
+    match st.core.refresh_exit_ip(body.mode).await {
+        Ok(info) => ok_json(info),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn post_refresh_probes(State(st): State<BridgeState>) -> Response {
+    match st.core.refresh_service_probes().await {
+        Ok(list) => ok_json(list),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn post_batch_delay(
+    State(st): State<BridgeState>,
+    Json(body): Json<GroupDelayReq>,
+) -> Response {
+    match st.core.batch_test_group_delays(body.group_name).await {
+        Ok(map) => ok_json(map),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }

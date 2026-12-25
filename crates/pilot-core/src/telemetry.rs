@@ -9,7 +9,8 @@ use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, VecDeque};
 
 pub const MAX_SERIES_POINTS: usize = 360;
-pub const MAX_RECENT_CONNECTIONS: usize = 300;
+pub const MAX_RECENT_CONNECTIONS: usize = 500;
+pub const MAX_DNS_QUERIES: usize = 500;
 pub const MAX_LOG_LINES: usize = 400;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -36,8 +37,19 @@ pub struct ConnectionRecord {
     pub upload_bytes: u64,
     pub download_bytes: u64,
     pub started_at: String,
+    pub duration_secs: u64,
     pub active: bool,
     pub geo: Option<GeoPoint>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct DnsQueryRecord {
+    pub id: String,
+    pub ts: i64,
+    pub domain: String,
+    pub qtype: String,
+    pub answer: String,
+    pub source: String,
 }
 
 #[derive(Clone, Debug, Serialize, Deserialize)]
@@ -88,12 +100,20 @@ pub struct GeoMapSnapshot {
 pub struct TelemetrySnapshot {
     pub upload_bps: u64,
     pub download_bps: u64,
+    pub peak_upload_bps: u64,
+    pub peak_download_bps: u64,
     pub upload_total_bytes: u64,
     pub download_total_bytes: u64,
     pub active_connections: usize,
+    pub tcp_connections: usize,
+    pub udp_connections: usize,
+    pub total_requests: u64,
+    pub dns_queries_total: u64,
     pub totals: DispositionTotals,
     pub series: Vec<RateSample>,
     pub connections: Vec<ConnectionRecord>,
+    pub recent_requests: Vec<ConnectionRecord>,
+    pub dns_queries: Vec<DnsQueryRecord>,
     pub geo_map: GeoMapSnapshot,
 }
 
@@ -103,10 +123,15 @@ pub struct TelemetryCollector {
     last_sample_ts: i64,
     upload_bps: u64,
     download_bps: u64,
+    peak_upload_bps: u64,
+    peak_download_bps: u64,
     series: VecDeque<RateSample>,
     seen_ids: BTreeMap<String, Disposition>,
+    first_seen_ts: BTreeMap<String, i64>,
     active_conns: Vec<ConnectionRecord>,
     recent_closed: VecDeque<ConnectionRecord>,
+    dns_queries: VecDeque<DnsQueryRecord>,
+    dns_queries_total: u64,
     totals: DispositionTotals,
     logs: VecDeque<LogEntry>,
     client_origin: GeoPoint,
@@ -126,13 +151,60 @@ impl TelemetryCollector {
             last_sample_ts: 0,
             upload_bps: 0,
             download_bps: 0,
+            peak_upload_bps: 0,
+            peak_download_bps: 0,
             series: VecDeque::with_capacity(MAX_SERIES_POINTS),
             seen_ids: BTreeMap::new(),
+            first_seen_ts: BTreeMap::new(),
             active_conns: Vec::new(),
             recent_closed: VecDeque::with_capacity(MAX_RECENT_CONNECTIONS),
+            dns_queries: VecDeque::with_capacity(MAX_DNS_QUERIES),
+            dns_queries_total: 0,
             totals: DispositionTotals::default(),
             logs: VecDeque::with_capacity(MAX_LOG_LINES),
             client_origin: geoip::default_client_origin(),
+        }
+    }
+
+    pub fn push_dns_query(
+        &mut self,
+        ts: i64,
+        domain: impl Into<String>,
+        qtype: impl Into<String>,
+        answer: impl Into<String>,
+        source: impl Into<String>,
+    ) {
+        self.dns_queries_total = self.dns_queries_total.saturating_add(1);
+        if self.dns_queries.len() >= MAX_DNS_QUERIES {
+            self.dns_queries.pop_front();
+        }
+        self.dns_queries.push_back(DnsQueryRecord {
+            id: format!("dns-{}", self.dns_queries_total),
+            ts,
+            domain: domain.into(),
+            qtype: qtype.into(),
+            answer: answer.into(),
+            source: source.into(),
+        });
+    }
+
+    /// Extracts real DNS query records from Mihomo `/logs?level=debug` messages when DNS capture is enabled.
+    pub fn ingest_mihomo_log_line(&mut self, ts: i64, payload: &str) {
+        // Mihomo emits lines like: `[DNS] example.com --> [1.2.3.4] A` or `resolve domain ...`
+        if let Some(rest) = payload.strip_prefix("[DNS] ") {
+            let mut parts = rest.split("-->");
+            let domain = parts.next().unwrap_or("").trim();
+            let right = parts.next().unwrap_or("").trim();
+            if !domain.is_empty() {
+                let qtype = if right.contains("AAAA") {
+                    "AAAA"
+                } else if right.contains("HTTPS") {
+                    "HTTPS"
+                } else {
+                    "A"
+                };
+                self.push_dns_query(ts, domain, qtype, right, "mihomo");
+            }
         }
     }
 
@@ -180,6 +252,8 @@ impl TelemetryCollector {
         let dd = snap.download_total.saturating_sub(self.last_download_total);
         self.upload_bps = if self.last_sample_ts > 0 { du / dt } else { 0 };
         self.download_bps = if self.last_sample_ts > 0 { dd / dt } else { 0 };
+        self.peak_upload_bps = self.peak_upload_bps.max(self.upload_bps);
+        self.peak_download_bps = self.peak_download_bps.max(self.download_bps);
         self.last_upload_total = snap.upload_total;
         self.last_download_total = snap.download_total;
         self.last_sample_ts = now_ts;
@@ -226,6 +300,8 @@ impl TelemetryCollector {
                 },
                 Some(&c.metadata.destination_ip),
             );
+            let first_seen = *self.first_seen_ts.entry(c.id.clone()).or_insert(now_ts);
+            let duration_secs = now_ts.saturating_sub(first_seen).max(0) as u64;
             next_active.push(ConnectionRecord {
                 id: c.id,
                 host,
@@ -241,6 +317,7 @@ impl TelemetryCollector {
                 upload_bytes: c.upload,
                 download_bytes: c.download,
                 started_at: c.start,
+                duration_secs,
                 active: true,
                 geo,
             });
@@ -251,6 +328,7 @@ impl TelemetryCollector {
             if !active_id_set.contains(&prev.id) {
                 let mut closed = prev;
                 closed.active = false;
+                self.first_seen_ts.remove(&closed.id);
                 if self.recent_closed.len() >= MAX_RECENT_CONNECTIONS {
                     self.recent_closed.pop_front();
                 }
@@ -330,15 +408,43 @@ impl TelemetryCollector {
             }
         }
 
+        let tcp_connections = self
+            .active_conns
+            .iter()
+            .filter(|c| c.network.eq_ignore_ascii_case("TCP"))
+            .count();
+        let udp_connections = self
+            .active_conns
+            .iter()
+            .filter(|c| c.network.eq_ignore_ascii_case("UDP"))
+            .count();
+        let total_requests = self
+            .totals
+            .proxy_connections
+            .saturating_add(self.totals.direct_connections)
+            .saturating_add(self.totals.reject_connections);
+        let recent_requests: Vec<ConnectionRecord> =
+            self.recent_closed.iter().rev().take(200).cloned().collect();
+        let dns_queries: Vec<DnsQueryRecord> =
+            self.dns_queries.iter().rev().take(200).cloned().collect();
+
         TelemetrySnapshot {
             upload_bps: self.upload_bps,
             download_bps: self.download_bps,
+            peak_upload_bps: self.peak_upload_bps,
+            peak_download_bps: self.peak_download_bps,
             upload_total_bytes: self.last_upload_total,
             download_total_bytes: self.last_download_total,
             active_connections: self.active_conns.len(),
+            tcp_connections,
+            udp_connections,
+            total_requests,
+            dns_queries_total: self.dns_queries_total,
             totals: self.totals.clone(),
             series: self.series.iter().cloned().collect(),
             connections: combined,
+            recent_requests,
+            dns_queries,
             geo_map: GeoMapSnapshot {
                 client_origin: self.client_origin.clone(),
                 nodes: nodes_map.into_values().collect(),
