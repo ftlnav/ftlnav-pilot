@@ -1,0 +1,18 @@
+[package]
+name = "ftlnav-pilot"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "FTL Nav Pilot native desktop client (Tauri v2 + React + @dashboard-collections/framework)"
+publish = false
+
+[build-dependencies]
+tauri-build = { version = "=2.8.0", features = [] }
+
+[dependencies]
+ftlnav-pilot-core = { path = "../../../crates/pilot-core", default-features = false }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+tauri = { version = "=2.13.0", features = ["tray-icon"] }
+tokio = { version = "1", features = ["time"] }
+uuid = { version = "1", features = ["serde"] }

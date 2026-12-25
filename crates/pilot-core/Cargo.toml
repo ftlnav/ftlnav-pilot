@@ -1,0 +1,40 @@
+[package]
+name = "ftlnav-pilot-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "UI-agnostic Rust core for FTL Nav Pilot (Native Pairing v1, Mihomo sidecar, full PROXY/DIRECT/REJECT telemetry)"
+
+[features]
+default = ["preview-server"]
+preview-server = ["dep:axum"]
+
+[dependencies]
+anyhow = "1"
+axum = { version = "0.8", optional = true }
+base64 = "0.22"
+ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "79d9d486503b2c9c5f747591f238a64e0064bfa1" }
+hex = "0.4"
+reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
+ring = "0.17"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_yaml = "0.9"
+sha2 = "0.10"
+tokio = { version = "1", features = ["fs", "io-util", "macros", "net", "process", "rt-multi-thread", "sync", "time"] }
+url = "2"
+uuid = { version = "1", features = ["serde", "v4"] }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.59", features = [
+    "Win32_Foundation",
+    "Win32_Security_Cryptography",
+    "Win32_System_Memory",
+    "Win32_System_Registry",
+    "Win32_Networking_WinInet",
+] }
+
+[[bin]]
+name = "pilot-preview"
+path = "src/bin/pilot_preview.rs"
+required-features = ["preview-server"]

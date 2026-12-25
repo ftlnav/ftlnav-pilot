@@ -1,0 +1,503 @@
+//! ProxyEngine trait and Mihomo sidecar controller.
+//!
+//! Security invariants:
+//! - Mihomo `external-controller` binds strictly to `127.0.0.1:<free-port>`
+//! - Protected with a fresh 32-byte CSPRNG Bearer secret per engine launch
+//! - Graceful shutdown + process kill on stop or Drop (no orphaned sidecars)
+
+use anyhow::{Context, Result, anyhow, bail};
+use reqwest::Client;
+use ring::rand::{SecureRandom, SystemRandom};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::path::{Path, PathBuf};
+use std::process::Stdio;
+use std::time::Duration;
+use tokio::process::{Child, Command};
+
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EngineState {
+    Stopped,
+    Starting,
+    Running,
+    Error,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct EngineStatus {
+    pub state: EngineState,
+    pub engine_name: String,
+    pub binary_path: Option<String>,
+    pub version: Option<String>,
+    pub mixed_port: u16,
+    pub controller_addr: Option<String>,
+    pub pid: Option<u32>,
+    pub last_error: Option<String>,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct ProxyNodeInfo {
+    pub name: String,
+    pub proxy_type: String,
+    pub now: Option<String>,
+    pub all: Vec<String>,
+    pub alive: bool,
+    pub delay_ms: Option<u32>,
+    pub logical_slot: Option<String>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MihomoConnectionsResponse {
+    #[serde(default, rename = "downloadTotal")]
+    pub download_total: u64,
+    #[serde(default, rename = "uploadTotal")]
+    pub upload_total: u64,
+    #[serde(default)]
+    pub connections: Vec<MihomoConnection>,
+}
+
+#[derive(Clone, Debug, Deserialize)]
+pub struct MihomoConnection {
+    pub id: String,
+    #[serde(default)]
+    pub upload: u64,
+    #[serde(default)]
+    pub download: u64,
+    #[serde(default)]
+    pub start: String,
+    #[serde(default)]
+    pub chains: Vec<String>,
+    #[serde(default)]
+    pub rule: String,
+    #[serde(default, rename = "rulePayload")]
+    pub rule_payload: String,
+    #[serde(default)]
+    pub metadata: MihomoConnMeta,
+}
+
+#[derive(Clone, Debug, Default, Deserialize)]
+pub struct MihomoConnMeta {
+    #[serde(default)]
+    pub network: String,
+    #[serde(default, rename = "type")]
+    pub conn_type: String,
+    #[serde(default, rename = "sourceIP")]
+    pub source_ip: String,
+    #[serde(default, rename = "destinationIP")]
+    pub destination_ip: String,
+    #[serde(default, rename = "sourcePort")]
+    pub source_port: String,
+    #[serde(default, rename = "destinationPort")]
+    pub destination_port: String,
+    #[serde(default)]
+    pub host: String,
+    #[serde(default, rename = "processPath")]
+    pub process_path: String,
+}
+
+pub fn pick_free_loopback_port() -> Result<u16> {
+    let listener = TcpListener::bind("127.0.0.1:0").context("bind ephemeral loopback port")?;
+    Ok(listener.local_addr()?.port())
+}
+
+pub fn generate_controller_secret() -> Result<String> {
+    let mut bytes = [0u8; 24];
+    SystemRandom::new()
+        .fill(&mut bytes)
+        .map_err(|_| anyhow!("CSPRNG failed"))?;
+    Ok(hex::encode(bytes))
+}
+
+pub fn locate_mihomo_binary(explicit: Option<&Path>) -> Option<PathBuf> {
+    if let Some(p) = explicit
+        && p.exists()
+    {
+        return Some(p.to_path_buf());
+    }
+    if let Ok(env_path) = std::env::var("FTLNAV_PILOT_MIHOMO_BIN") {
+        let p = PathBuf::from(env_path);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let names: &[&str] = if cfg!(windows) {
+        &["mihomo.exe", "mihomo-windows-amd64.exe"]
+    } else {
+        &["mihomo", "mihomo-linux-amd64"]
+    };
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for name in names {
+            let cand = dir.join(name);
+            if cand.exists() {
+                return Some(cand);
+            }
+            let sidecar = dir.join("sidecars").join(name);
+            if sidecar.exists() {
+                return Some(sidecar);
+            }
+        }
+    }
+    None
+}
+
+pub struct MihomoEngine {
+    runtime_dir: PathBuf,
+    binary_path: Option<PathBuf>,
+    child: Option<Child>,
+    state: EngineState,
+    version: Option<String>,
+    mixed_port: u16,
+    controller_port: Option<u16>,
+    controller_secret: Option<String>,
+    last_error: Option<String>,
+    http: Client,
+}
+
+impl MihomoEngine {
+    pub fn new(runtime_dir: PathBuf, binary_path: Option<PathBuf>, mixed_port: u16) -> Self {
+        let http = Client::builder()
+            .no_proxy()
+            .timeout(Duration::from_secs(5))
+            .build()
+            .expect("build loopback reqwest client");
+        Self {
+            runtime_dir,
+            binary_path,
+            child: None,
+            state: EngineState::Stopped,
+            version: None,
+            mixed_port,
+            controller_port: None,
+            controller_secret: None,
+            last_error: None,
+            http,
+        }
+    }
+
+    pub fn set_binary_path(&mut self, path: Option<PathBuf>) {
+        self.binary_path = path;
+    }
+
+    pub fn set_mixed_port(&mut self, port: u16) {
+        self.mixed_port = port;
+    }
+
+    pub fn status(&self) -> EngineStatus {
+        EngineStatus {
+            state: self.state.clone(),
+            engine_name: "mihomo".into(),
+            binary_path: self
+                .binary_path
+                .as_ref()
+                .map(|p| p.to_string_lossy().into_owned()),
+            version: self.version.clone(),
+            mixed_port: self.mixed_port,
+            controller_addr: self.controller_port.map(|p| format!("127.0.0.1:{p}")),
+            pid: self.child.as_ref().and_then(Child::id),
+            last_error: self.last_error.clone(),
+        }
+    }
+
+    pub async fn start_with_yaml(
+        &mut self,
+        runtime_yaml: &str,
+        controller_port: u16,
+        controller_secret: String,
+    ) -> Result<EngineStatus> {
+        self.stop().await?;
+        let Some(bin) = locate_mihomo_binary(self.binary_path.as_deref()) else {
+            let msg = "Mihomo sidecar binary not found; configure binary path in Settings or set FTLNAV_PILOT_MIHOMO_BIN".to_string();
+            self.state = EngineState::Error;
+            self.last_error = Some(msg.clone());
+            bail!(msg);
+        };
+        self.binary_path = Some(bin.clone());
+
+        std::fs::create_dir_all(&self.runtime_dir)?;
+        let cfg_path = self.runtime_dir.join("runtime-config.yaml");
+        std::fs::write(&cfg_path, runtime_yaml.as_bytes())?;
+
+        self.state = EngineState::Starting;
+        self.last_error = None;
+        self.controller_port = Some(controller_port);
+        self.controller_secret = Some(controller_secret.clone());
+
+        let mut cmd = Command::new(&bin);
+        cmd.arg("-d")
+            .arg(&self.runtime_dir)
+            .arg("-f")
+            .arg(&cfg_path)
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .kill_on_drop(true);
+        #[cfg(windows)]
+        {
+            const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+            cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        let child = cmd
+            .spawn()
+            .with_context(|| format!("spawn mihomo sidecar {:?}", bin))?;
+        self.child = Some(child);
+
+        // Wait up to 6s for loopback external-controller /version health.
+        let base = format!("http://127.0.0.1:{controller_port}");
+        let mut ready_version = None;
+        for _ in 0..30 {
+            if let Some(child) = &mut self.child
+                && let Ok(Some(exit)) = child.try_wait()
+            {
+                let msg = format!("mihomo sidecar exited prematurely with status {exit}");
+                self.state = EngineState::Error;
+                self.last_error = Some(msg.clone());
+                self.child = None;
+                bail!(msg);
+            }
+            if let Ok(resp) = self
+                .http
+                .get(format!("{base}/version"))
+                .bearer_auth(&controller_secret)
+                .send()
+                .await
+                && resp.status().is_success()
+                && let Ok(v) = resp.json::<Value>().await
+            {
+                ready_version = v
+                    .get("version")
+                    .and_then(Value::as_str)
+                    .map(ToOwned::to_owned);
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(200)).await;
+        }
+
+        if let Some(ver) = ready_version {
+            self.version = Some(ver);
+            self.state = EngineState::Running;
+            Ok(self.status())
+        } else {
+            self.stop().await.ok();
+            let msg = "timed out waiting for Mihomo loopback controller".to_string();
+            self.state = EngineState::Error;
+            self.last_error = Some(msg.clone());
+            bail!(msg)
+        }
+    }
+
+    pub async fn stop(&mut self) -> Result<()> {
+        if let Some(mut child) = self.child.take() {
+            let _ = child.kill().await;
+            let _ = child.wait().await;
+        }
+        self.state = EngineState::Stopped;
+        self.controller_port = None;
+        self.controller_secret = None;
+        Ok(())
+    }
+
+    pub async fn reload_yaml(&mut self, runtime_yaml: &str) -> Result<()> {
+        let (base, secret) = self.controller_auth()?;
+        let cfg_path = self.runtime_dir.join("runtime-config.yaml");
+        std::fs::write(&cfg_path, runtime_yaml.as_bytes())?;
+        let resp = self
+            .http
+            .put(format!("{base}/configs?force=true"))
+            .bearer_auth(&secret)
+            .json(&serde_json::json!({ "path": cfg_path.to_string_lossy() }))
+            .send()
+            .await
+            .context("PUT /configs reload")?;
+        if !resp.status().is_success() {
+            bail!("Mihomo config reload failed: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    pub async fn list_proxies(&self) -> Result<Vec<ProxyNodeInfo>> {
+        let (base, secret) = self.controller_auth()?;
+        let resp = self
+            .http
+            .get(format!("{base}/proxies"))
+            .bearer_auth(&secret)
+            .send()
+            .await
+            .context("GET /proxies")?;
+        if !resp.status().is_success() {
+            bail!("GET /proxies failed: HTTP {}", resp.status());
+        }
+        let body: Value = resp.json().await?;
+        let Some(map) = body.get("proxies").and_then(Value::as_object) else {
+            return Ok(Vec::new());
+        };
+        let mut out = Vec::new();
+        for (name, val) in map {
+            let proxy_type = val
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("Unknown")
+                .to_string();
+            let now = val
+                .get("now")
+                .and_then(Value::as_str)
+                .map(ToOwned::to_owned);
+            let all = val
+                .get("all")
+                .and_then(Value::as_array)
+                .map(|arr| {
+                    arr.iter()
+                        .filter_map(Value::as_str)
+                        .map(ToOwned::to_owned)
+                        .collect()
+                })
+                .unwrap_or_default();
+            let alive = val.get("alive").and_then(Value::as_bool).unwrap_or(true);
+            let delay_ms = val
+                .get("history")
+                .and_then(Value::as_array)
+                .and_then(|arr| arr.last())
+                .and_then(|h| h.get("delay"))
+                .and_then(Value::as_u64)
+                .and_then(|d| if d > 0 { u32::try_from(d).ok() } else { None });
+            let logical_slot = crate::profiles::infer_logical_slot(name).map(ToOwned::to_owned);
+            out.push(ProxyNodeInfo {
+                name: name.clone(),
+                proxy_type,
+                now,
+                all,
+                alive,
+                delay_ms,
+                logical_slot,
+            });
+        }
+        out.sort_by(|a, b| a.name.cmp(&b.name));
+        Ok(out)
+    }
+
+    pub async fn select_proxy(&self, group: &str, target: &str) -> Result<()> {
+        let (base, secret) = self.controller_auth()?;
+        let encoded = url::form_urlencoded::byte_serialize(group.as_bytes()).collect::<String>();
+        let resp = self
+            .http
+            .put(format!("{base}/proxies/{encoded}"))
+            .bearer_auth(&secret)
+            .json(&serde_json::json!({ "name": target }))
+            .send()
+            .await
+            .context("PUT /proxies/{group}")?;
+        if !resp.status().is_success() {
+            bail!(
+                "Mihomo rejected proxy select '{group}' -> '{target}': HTTP {}",
+                resp.status()
+            );
+        }
+        Ok(())
+    }
+
+    pub async fn test_delay(
+        &self,
+        proxy_name: &str,
+        test_url: &str,
+        timeout_ms: u32,
+    ) -> Result<u32> {
+        let (base, secret) = self.controller_auth()?;
+        let encoded =
+            url::form_urlencoded::byte_serialize(proxy_name.as_bytes()).collect::<String>();
+        let resp = self
+            .http
+            .get(format!("{base}/proxies/{encoded}/delay"))
+            .bearer_auth(&secret)
+            .query(&[("url", test_url), ("timeout", &timeout_ms.to_string())])
+            .send()
+            .await
+            .context("GET /proxies/{name}/delay")?;
+        if !resp.status().is_success() {
+            bail!("delay test failed: HTTP {}", resp.status());
+        }
+        let body: Value = resp.json().await?;
+        let delay = body
+            .get("delay")
+            .and_then(Value::as_u64)
+            .ok_or_else(|| anyhow!("delay field missing"))?;
+        Ok(u32::try_from(delay).unwrap_or(u32::MAX))
+    }
+
+    pub async fn fetch_connections(&self) -> Result<MihomoConnectionsResponse> {
+        let (base, secret) = self.controller_auth()?;
+        let resp = self
+            .http
+            .get(format!("{base}/connections"))
+            .bearer_auth(&secret)
+            .send()
+            .await
+            .context("GET /connections")?;
+        if !resp.status().is_success() {
+            bail!("GET /connections failed: HTTP {}", resp.status());
+        }
+        Ok(resp.json().await?)
+    }
+
+    pub async fn set_mode(&self, mode: &str) -> Result<()> {
+        let (base, secret) = self.controller_auth()?;
+        let resp = self
+            .http
+            .patch(format!("{base}/configs"))
+            .bearer_auth(&secret)
+            .json(&serde_json::json!({ "mode": mode }))
+            .send()
+            .await
+            .context("PATCH /configs mode")?;
+        if !resp.status().is_success() {
+            bail!("PATCH /configs failed: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
+    pub async fn close_all_connections(&self) -> Result<()> {
+        let (base, secret) = self.controller_auth()?;
+        let _ = self
+            .http
+            .delete(format!("{base}/connections"))
+            .bearer_auth(&secret)
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    pub async fn close_connection(&self, id: &str) -> Result<()> {
+        let (base, secret) = self.controller_auth()?;
+        let _ = self
+            .http
+            .delete(format!("{base}/connections/{id}"))
+            .bearer_auth(&secret)
+            .send()
+            .await?;
+        Ok(())
+    }
+
+    fn controller_auth(&self) -> Result<(String, String)> {
+        if self.state != EngineState::Running {
+            bail!("Mihomo engine is not running");
+        }
+        let port = self
+            .controller_port
+            .ok_or_else(|| anyhow!("missing controller port"))?;
+        let secret = self
+            .controller_secret
+            .clone()
+            .ok_or_else(|| anyhow!("missing controller secret"))?;
+        Ok((format!("http://127.0.0.1:{port}"), secret))
+    }
+
+    pub fn proxy_delay_map(proxies: &[ProxyNodeInfo]) -> BTreeMap<String, u32> {
+        proxies
+            .iter()
+            .filter_map(|p| p.delay_ms.map(|d| (p.name.clone(), d)))
+            .collect()
+    }
+}
