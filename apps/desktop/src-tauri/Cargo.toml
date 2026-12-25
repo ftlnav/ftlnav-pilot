@@ -6,6 +6,10 @@ license.workspace = true
 description = "FTL Nav Pilot native desktop client (Tauri v2 + React + @dashboard-collections/framework)"
 publish = false
 
+[features]
+default = ["custom-protocol"]
+custom-protocol = ["tauri/custom-protocol"]
+
 [build-dependencies]
 tauri-build = { version = "=2.8.0", features = [] }
 
