@@ -110,7 +110,9 @@ pub async fn serve(core: PilotCore, bind: SocketAddr, static_dir: Option<PathBuf
         .route("/api/settings", put(put_settings))
         .route("/api/mode", put(put_mode))
         .route("/api/allow-lan", put(put_allow_lan))
+        .route("/api/auto-start", put(put_auto_start))
         .route("/api/tun", put(put_tun))
+        .route("/api/tun/elevate", post(post_elevate_tun))
         .route("/api/dns-capture", put(put_dns_capture))
         .route("/api/exit-ip/refresh", post(post_refresh_exit_ip))
         .route("/api/probes/refresh", post(post_refresh_probes))
@@ -187,9 +189,26 @@ async fn put_allow_lan(State(st): State<BridgeState>, Json(body): Json<BoolToggl
     }
 }
 
+async fn put_auto_start(
+    State(st): State<BridgeState>,
+    Json(body): Json<BoolToggleReq>,
+) -> Response {
+    match st.core.set_auto_start(body.enabled).await {
+        Ok(s) => ok_json(s),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
 async fn put_tun(State(st): State<BridgeState>, Json(body): Json<BoolToggleReq>) -> Response {
     match st.core.set_tun(body.enabled).await {
         Ok(s) => ok_json(s),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn post_elevate_tun() -> Response {
+    match crate::network::relaunch_elevated_for_tun() {
+        Ok(()) => ok_json(json!({ "relaunched": true })),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }

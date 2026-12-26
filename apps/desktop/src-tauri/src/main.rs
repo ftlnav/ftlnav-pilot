@@ -8,10 +8,15 @@ use ftlnav_pilot_core::system_proxy::SystemProxyStatus;
 use ftlnav_pilot_core::telemetry::LogEntry;
 use ftlnav_pilot_core::{PendingPairingSummary, PilotCore, PilotOverview, PilotSettings};
 use std::collections::BTreeMap;
+use std::net::TcpListener;
+use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 use tauri::{AppHandle, Manager, State};
 use uuid::Uuid;
+
+#[derive(Clone)]
+struct InstanceLockState(Arc<Mutex<Option<TcpListener>>>);
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -61,6 +66,29 @@ async fn pilot_set_allow_lan(
 #[tauri::command]
 async fn pilot_set_tun(core: State<'_, PilotCore>, enabled: bool) -> Result<PilotSettings, String> {
     core.set_tun(enabled).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_set_auto_start(
+    core: State<'_, PilotCore>,
+    enabled: bool,
+) -> Result<PilotSettings, String> {
+    core.set_auto_start(enabled).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_relaunch_elevated(
+    app: AppHandle,
+    core: State<'_, PilotCore>,
+    lock_state: State<'_, InstanceLockState>,
+) -> Result<(), String> {
+    let _ = core.stop_engine().await;
+    if let Ok(mut guard) = lock_state.0.lock() {
+        guard.take();
+    }
+    ftlnav_pilot_core::network::relaunch_elevated_for_tun().map_err(err_str)?;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -250,19 +278,22 @@ fn acquire_single_instance_lock() -> Option<std::net::TcpListener> {
 }
 
 fn main() {
-    let _single_instance_guard = match acquire_single_instance_lock() {
-        Some(guard) => guard,
+    let enable_tun_arg = std::env::args().any(|a| a == "--enable-tun");
+    let single_instance_guard = match acquire_single_instance_lock() {
+        Some(guard) => InstanceLockState(Arc::new(Mutex::new(Some(guard)))),
         None => {
             eprintln!("FTL Nav Pilot is already running.");
             std::process::exit(0);
         }
     };
     let core = PilotCore::open(None).expect("open FTL Nav Pilot core");
+    let boot_core = core.clone();
     let poller = core.clone();
-    let shutdown_core = core.clone();
+    let tray_core = core.clone();
 
     tauri::Builder::default()
         .manage(core)
+        .manage(single_instance_guard)
         .invoke_handler(tauri::generate_handler![
             pilot_overview,
             pilot_logs,
@@ -270,7 +301,9 @@ fn main() {
             pilot_update_settings,
             pilot_set_routing_mode,
             pilot_set_allow_lan,
+            pilot_set_auto_start,
             pilot_set_tun,
+            pilot_relaunch_elevated,
             pilot_set_dns_capture,
             pilot_refresh_exit_ip,
             pilot_refresh_probes,
@@ -294,6 +327,11 @@ fn main() {
             pilot_delete_profile,
         ])
         .setup(move |app| {
+            if enable_tun_arg {
+                tauri::async_runtime::spawn(async move {
+                    let _ = boot_core.set_tun(true).await;
+                });
+            }
             tauri::async_runtime::spawn(async move {
                 let mut tick = tokio::time::interval(std::time::Duration::from_millis(1000));
                 loop {
@@ -303,23 +341,74 @@ fn main() {
             });
 
             let show = MenuItem::with_id(app, "show", "Show FTL Nav Pilot", true, None::<&str>)?;
+            let toggle_core = MenuItem::with_id(
+                app,
+                "toggle_core",
+                "Start / Stop Proxy Core",
+                true,
+                None::<&str>,
+            )?;
+            let mode_rule = MenuItem::with_id(app, "mode_rule", "Mode: Rule", true, None::<&str>)?;
+            let mode_global =
+                MenuItem::with_id(app, "mode_global", "Mode: Global", true, None::<&str>)?;
+            let mode_direct =
+                MenuItem::with_id(app, "mode_direct", "Mode: Direct", true, None::<&str>)?;
             let hide = MenuItem::with_id(app, "hide", "Hide Window", true, None::<&str>)?;
             let quit = MenuItem::with_id(app, "quit", "Quit & Disconnect", true, None::<&str>)?;
-            let menu = Menu::with_items(app, &[&show, &hide, &quit])?;
-            let quit_core = shutdown_core.clone();
+            let menu = Menu::with_items(
+                app,
+                &[
+                    &show,
+                    &toggle_core,
+                    &mode_rule,
+                    &mode_global,
+                    &mode_direct,
+                    &hide,
+                    &quit,
+                ],
+            )?;
             let tray = TrayIconBuilder::with_id("pilot-tray")
                 .tooltip("FTL Nav Pilot")
                 .menu(&menu)
                 .show_menu_on_left_click(false)
                 .on_menu_event(move |app, event| match event.id.as_ref() {
                     "show" => show_main(app),
+                    "toggle_core" => {
+                        let c = tray_core.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let st = c.overview().await.engine.state;
+                            if st == ftlnav_pilot_core::engine::EngineState::Running {
+                                let _ = c.stop_engine().await;
+                            } else {
+                                let _ = c.start_engine().await;
+                            }
+                        });
+                    }
+                    "mode_rule" => {
+                        let c = tray_core.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = c.set_routing_mode("rule").await;
+                        });
+                    }
+                    "mode_global" => {
+                        let c = tray_core.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = c.set_routing_mode("global").await;
+                        });
+                    }
+                    "mode_direct" => {
+                        let c = tray_core.clone();
+                        tauri::async_runtime::spawn(async move {
+                            let _ = c.set_routing_mode("direct").await;
+                        });
+                    }
                     "hide" => {
                         if let Some(w) = app.get_webview_window("main") {
                             let _ = w.hide();
                         }
                     }
                     "quit" => {
-                        let c = quit_core.clone();
+                        let c = tray_core.clone();
                         tauri::async_runtime::block_on(async move {
                             let _ = c.stop_engine().await;
                         });

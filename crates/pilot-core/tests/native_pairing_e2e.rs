@@ -187,6 +187,12 @@ rules:
         core.set_allow_lan(false).await.unwrap();
         assert!(!core.overview().await.engine.allow_lan);
 
+        // Verify on-demand DNS capture toggle starts & cleanly stops background Mihomo log stream
+        core.set_dns_capture(true).await.unwrap();
+        assert!(core.overview().await.settings.dns_capture);
+        core.set_dns_capture(false).await.unwrap();
+        assert!(!core.overview().await.settings.dns_capture);
+
         let stopped = core.stop_engine().await.unwrap();
         assert_eq!(
             stopped.state,

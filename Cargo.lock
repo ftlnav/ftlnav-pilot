@@ -918,7 +918,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-pilot"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "ftlnav-pilot-core",
  "serde",
@@ -931,7 +931,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-pilot-core"
-version = "0.1.0-alpha.2"
+version = "0.1.0-alpha.3"
 dependencies = [
  "anyhow",
  "axum",

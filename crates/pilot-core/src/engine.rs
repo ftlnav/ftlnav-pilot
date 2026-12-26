@@ -532,6 +532,25 @@ impl MihomoEngine {
         Ok(())
     }
 
+    pub async fn set_log_level(&self, level: &str) -> Result<()> {
+        if self.state != EngineState::Running {
+            return Ok(());
+        }
+        let (base, secret) = self.controller_auth()?;
+        let resp = self
+            .http
+            .patch(format!("{base}/configs"))
+            .bearer_auth(&secret)
+            .json(&serde_json::json!({ "log-level": level }))
+            .send()
+            .await
+            .context("PATCH /configs log-level")?;
+        if !resp.status().is_success() {
+            bail!("PATCH /configs log-level failed: HTTP {}", resp.status());
+        }
+        Ok(())
+    }
+
     pub async fn set_allow_lan(&mut self, allow_lan: bool) -> Result<()> {
         self.allow_lan = allow_lan;
         if self.state != EngineState::Running {

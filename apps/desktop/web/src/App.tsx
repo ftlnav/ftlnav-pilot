@@ -130,6 +130,7 @@ export function App() {
   const [probingExit, setProbingExit] = useState(false)
   const [probingServices, setProbingServices] = useState(false)
   const [copiedLan, setCopiedLan] = useState(false)
+  const [showTunElevatePrompt, setShowTunElevatePrompt] = useState(false)
   const [errorMsg, setErrorMsg] = useState('')
   const [infoMsg, setInfoMsg] = useState('')
 
@@ -632,6 +633,39 @@ export function App() {
             {infoMsg}
           </div>
         )}
+        {showTunElevatePrompt && (
+          <div
+            className="pilot-banner info"
+            role="dialog"
+            data-testid="tun-elevate-prompt"
+            style={{ display: 'flex', flexWrap: 'wrap', alignItems: 'center', justifyContent: 'space-between', gap: 10 }}
+          >
+            <span>{t.tunElevatePrompt}</span>
+            <div className="pilot-actions">
+              <button
+                type="button"
+                className="pilot-btn small primary"
+                disabled={busy}
+                data-testid="tun-elevate-confirm-btn"
+                onClick={() =>
+                  void runAction(async () => {
+                    await pilotApi.relaunchElevated()
+                    setShowTunElevatePrompt(false)
+                  })
+                }
+              >
+                <Shield size={12} /> {t.tunElevateBtn}
+              </button>
+              <button
+                type="button"
+                className="pilot-btn small"
+                onClick={() => setShowTunElevatePrompt(false)}
+              >
+                {t.close}
+              </button>
+            </div>
+          </div>
+        )}
 
         {/* ==================== 009-D SINGLE-SCREEN 4-ROW 11-CARD BENTO COCKPIT ==================== */}
         {activeTab === 'dashboard' && (
@@ -790,17 +824,23 @@ export function App() {
                   overview?.settings.tun_enabled
                     ? t.tunRunning
                     : overview?.tun_admin_available
-                      ? t.tunOff
+                      ? overview.wintun_present
+                        ? t.tunOff
+                        : 'wintun.dll missing'
                       : t.tunAdminNeeded
                 }
                 icon={<Shield size={15} />}
                 checked={Boolean(overview?.settings.tun_enabled)}
                 disabled={busy}
-                onChange={next =>
+                onChange={next => {
+                  if (next && !overview?.tun_admin_available) {
+                    setShowTunElevatePrompt(true)
+                    return
+                  }
                   void runAction(async () => {
                     await pilotApi.setTun(next)
                   })
-                }
+                }}
               />
             </div>
 
@@ -1019,12 +1059,40 @@ export function App() {
                 {activityTab === 'live' && renderDenseTable(liveConnections)}
                 {activityTab === 'recent' && renderDenseTable(recentRequests)}
                 {activityTab === 'dns' && (
-                  <div className="pilot-dense-table-wrap">
+                  <div className="pilot-dense-table-wrap" style={{ display: 'flex', flexDirection: 'column', gap: 6 }}>
+                    <div style={{ display: 'flex', justifyContent: 'space-between', alignItems: 'center', gap: 8 }}>
+                      <span style={{ fontSize: '0.73rem', color: 'var(--dc-muted)' }}>
+                        {overview?.settings.dns_capture
+                          ? isZh
+                            ? '实时订阅 Mihomo DNS 日志流中（低开销）'
+                            : 'Live Mihomo DNS log stream active'
+                          : isZh
+                            ? '默认关闭以保持零空闲 CPU 开销'
+                            : 'Disabled by default for zero idle overhead'}
+                      </span>
+                      <button
+                        type="button"
+                        className={`pilot-btn small ${overview?.settings.dns_capture ? '' : 'primary'}`}
+                        disabled={busy}
+                        data-testid="dns-capture-toggle-btn"
+                        onClick={() =>
+                          void runAction(async () => {
+                            await pilotApi.setDnsCapture(!overview?.settings.dns_capture)
+                          })
+                        }
+                      >
+                        {overview?.settings.dns_capture ? t.dnsCaptureOn : t.dnsCaptureOff}
+                      </button>
+                    </div>
                     {(overview?.telemetry.dns_queries.length ?? 0) === 0 ? (
                       <div className="dc-ck-empty">
-                        {isZh
-                          ? '暂无 DNS 查询记录（可在设置中开启 DNS 查询捕获）'
-                          : 'No DNS queries captured yet (enable DNS capture in Settings)'}
+                        {overview?.settings.dns_capture
+                          ? isZh
+                            ? '已开启 DNS 捕获，等待新的域名解析事件…'
+                            : 'DNS capture active — waiting for lookups…'
+                          : isZh
+                            ? '点击右上角「开启实时 DNS 捕获」开始记录域名解析'
+                            : 'Click "Start Live DNS Capture" above to trace lookups'}
                       </div>
                     ) : (
                       <table className="pilot-dense-table">
@@ -1663,9 +1731,14 @@ export function App() {
                 source={`${overview?.engine.version ?? overview?.engine.state ?? 'stopped'} · LAN ${overview?.lan_ip ?? '127.0.0.1'}`}
               />
               <MetricCard
-                label="TUN Privilege"
-                value={overview?.tun_admin_available ? 'Admin OK' : 'Standard User'}
-                source="009-E Wintun Elevation Planned"
+                label="TUN & Wintun"
+                value={overview?.tun_admin_available ? 'Admin OK' : 'UAC Ready'}
+                source={overview?.wintun_present ? 'wintun.dll ready' : 'wintun.dll not found'}
+              />
+              <MetricCard
+                label="Offline GeoIP"
+                value={overview?.geoip_mmdb_loaded ? 'MMDB Loaded' : 'Prefix Fallback'}
+                source={overview?.geoip_mmdb_path ?? 'Drop Country.mmdb in sidecars/'}
               />
             </div>
             <div className="pilot-log-list" data-testid="pilot-log-list">
@@ -1766,6 +1839,28 @@ export function App() {
                     }
                     placeholder="C:\...\mihomo.exe"
                   />
+                </label>
+                <label className="pilot-field">
+                  <span>{t.geoipMmdbLabel}</span>
+                  <input
+                    type="text"
+                    value={settingsDraft.geoip_mmdb_path ?? ''}
+                    onChange={e =>
+                      setSettingsDraft({
+                        ...settingsDraft,
+                        geoip_mmdb_path: e.target.value.trim() ? e.target.value : null,
+                      })
+                    }
+                    placeholder="C:\...\GeoLite2-City.mmdb"
+                  />
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem' }}>
+                  <input
+                    type="checkbox"
+                    checked={settingsDraft.auto_start}
+                    onChange={e => setSettingsDraft({ ...settingsDraft, auto_start: e.target.checked })}
+                  />
+                  <span>{t.autoStartLabel}</span>
                 </label>
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem' }}>
                   <input

@@ -6,10 +6,13 @@
 //! - When probes fail or offline, return explicit `ok: false` / `error` status.
 
 use crate::pairing::now_unix;
+use crate::system_proxy::SystemProxyGuard;
+use anyhow::{Result, bail};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use std::net::UdpSocket;
+use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Debug, Default, Serialize, Deserialize)]
@@ -271,8 +274,7 @@ pub async fn probe_exit_ip(proxy_port: Option<u16>, mode: &str) -> ExitIpInfo {
             .and_then(|c| c.get("type"))
             .and_then(Value::as_str)
             .filter(|s| !s.is_empty())
-            .map(ToOwned::to_owned)
-            .or_else(|| Some("ISP".into()));
+            .map(ToOwned::to_owned);
         return ExitIpInfo {
             ip,
             country_code,
@@ -370,7 +372,7 @@ pub async fn probe_services(
                 Ok(resp) => {
                     let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
                     let code = resp.status().as_u16();
-                    let ok = code < 500;
+                    let ok = (200..400).contains(&code);
                     ServiceProbeResult {
                         id: t.id,
                         name: t.name,
@@ -413,6 +415,205 @@ pub async fn probe_services(
     results
 }
 
+/// Locates `wintun.dll` required for Windows TUN virtual NIC mode.
+pub fn locate_wintun_dll(runtime_dir: &Path) -> Option<PathBuf> {
+    if !cfg!(windows) {
+        return None;
+    }
+    if let Ok(env_p) = std::env::var("FTLNAV_PILOT_WINTUN_DLL") {
+        let p = PathBuf::from(env_p);
+        if p.exists() {
+            return Some(p);
+        }
+    }
+    let runtime_cand = runtime_dir.join("wintun.dll");
+    if runtime_cand.exists() {
+        return Some(runtime_cand);
+    }
+    if let Ok(exe) = std::env::current_exe()
+        && let Some(dir) = exe.parent()
+    {
+        for rel in ["sidecars\\wintun.dll", "wintun.dll"] {
+            let cand = dir.join(rel);
+            if cand.exists() {
+                return Some(cand);
+            }
+        }
+    }
+    let sys32 = PathBuf::from(r"C:\Windows\System32\wintun.dll");
+    if sys32.exists() {
+        return Some(sys32);
+    }
+    None
+}
+
+/// Ensures `wintun.dll` is present in Mihomo's runtime working directory before enabling TUN.
+pub fn ensure_wintun_in_runtime(runtime_dir: &Path) -> Option<PathBuf> {
+    let found = locate_wintun_dll(runtime_dir)?;
+    let target = runtime_dir.join("wintun.dll");
+    if found != target && !target.exists() {
+        let _ = std::fs::create_dir_all(runtime_dir);
+        let _ = std::fs::copy(&found, &target);
+    }
+    if target.exists() {
+        Some(target)
+    } else {
+        Some(found)
+    }
+}
+
+/// Controlled UAC elevation helper for Windows TUN mode (`ShellExecuteW("runas")`).
+/// Strictly blocked in test/guarded environments so automated tests never trigger UAC prompts.
+pub fn relaunch_elevated_for_tun() -> Result<()> {
+    if SystemProxyGuard::is_guard_disabled() {
+        bail!(
+            "UAC elevation is disabled in guarded test mode (FTLNAV_PILOT_DISABLE_SYSTEM_PROXY=1)"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::UI::Shell::ShellExecuteW;
+        use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
+
+        let exe = std::env::current_exe()?;
+        let exe_dir = exe
+            .parent()
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let verb: Vec<u16> = "runas\0".encode_utf16().collect();
+        let file: Vec<u16> = format!("{}\0", exe.to_string_lossy())
+            .encode_utf16()
+            .collect();
+        let params: Vec<u16> = "--enable-tun\0".encode_utf16().collect();
+        let dir: Vec<u16> = format!("{exe_dir}\0").encode_utf16().collect();
+
+        let res = unsafe {
+            ShellExecuteW(
+                std::ptr::null_mut(),
+                verb.as_ptr(),
+                file.as_ptr(),
+                params.as_ptr(),
+                dir.as_ptr(),
+                SW_SHOWNORMAL,
+            )
+        };
+        if (res as isize) <= 32 {
+            bail!(
+                "Windows UAC elevation was cancelled or failed (code={})",
+                res as isize
+            );
+        }
+        Ok(())
+    }
+    #[cfg(not(windows))]
+    {
+        bail!(
+            "Interactive UAC relaunch is only supported on Windows; run with elevated privileges on Unix"
+        )
+    }
+}
+
+/// Reads whether FTL Nav Pilot per-user auto-start is registered in HKCU Run.
+pub fn get_auto_start_enabled() -> bool {
+    if SystemProxyGuard::is_guard_disabled() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_READ, RegCloseKey, RegOpenKeyExW, RegQueryValueExW,
+        };
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let name: Vec<u16> = "FTLNavPilot\0".encode_utf16().collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_READ, &mut hkey) };
+        if rc != 0 {
+            return false;
+        }
+        let mut ty: u32 = 0;
+        let mut len: u32 = 0;
+        let q = unsafe {
+            RegQueryValueExW(
+                hkey,
+                name.as_ptr(),
+                std::ptr::null_mut(),
+                &mut ty,
+                std::ptr::null_mut(),
+                &mut len,
+            )
+        };
+        unsafe {
+            RegCloseKey(hkey);
+        }
+        q == 0 && len > 0
+    }
+    #[cfg(not(windows))]
+    {
+        false
+    }
+}
+
+/// Sets or removes per-user Windows auto-start (`HKCU\...\Run\FTLNavPilot`).
+/// Strictly guarded in test mode so tests never touch host Windows Registry!
+pub fn set_auto_start_enabled(enabled: bool) -> Result<bool> {
+    if SystemProxyGuard::is_guard_disabled() {
+        return Ok(enabled);
+    }
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_WRITE, REG_SZ, RegCloseKey, RegDeleteValueW,
+            RegOpenKeyExW, RegSetValueExW,
+        };
+        let subkey: Vec<u16> = "Software\\Microsoft\\Windows\\CurrentVersion\\Run\0"
+            .encode_utf16()
+            .collect();
+        let name: Vec<u16> = "FTLNavPilot\0".encode_utf16().collect();
+        let mut hkey: HKEY = std::ptr::null_mut();
+        let rc =
+            unsafe { RegOpenKeyExW(HKEY_CURRENT_USER, subkey.as_ptr(), 0, KEY_WRITE, &mut hkey) };
+        if rc != 0 {
+            bail!("failed to open HKCU Run registry key (code={rc})");
+        }
+        if enabled {
+            let exe = std::env::current_exe()?;
+            let val: Vec<u16> = format!("\"{}\"\0", exe.to_string_lossy())
+                .encode_utf16()
+                .collect();
+            let wr = unsafe {
+                RegSetValueExW(
+                    hkey,
+                    name.as_ptr(),
+                    0,
+                    REG_SZ,
+                    val.as_ptr() as *const u8,
+                    (val.len() * 2) as u32,
+                )
+            };
+            unsafe {
+                RegCloseKey(hkey);
+            }
+            if wr != 0 {
+                bail!("failed to write HKCU Run auto-start entry (code={wr})");
+            }
+            Ok(true)
+        } else {
+            unsafe {
+                let _ = RegDeleteValueW(hkey, name.as_ptr());
+                RegCloseKey(hkey);
+            }
+            Ok(false)
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        Ok(enabled)
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -430,5 +631,8 @@ mod tests {
         assert_eq!(probes[1].id, "github");
         assert_eq!(probes[2].id, "ftl-hub");
         assert!(probes[2].url.ends_with("/healthz"));
+        assert!(relaunch_elevated_for_tun().is_err());
+        assert!(set_auto_start_enabled(true).unwrap());
+        assert!(!get_auto_start_enabled());
     }
 }
