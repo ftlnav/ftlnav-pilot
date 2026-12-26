@@ -1,0 +1,18 @@
+name: ftlnav_pilot_flutter
+description: FTL Nav Pilot Windows Desktop (Flutter GPU 120Hz Edition sharing Rust pilot-core)
+publish_to: 'none'
+version: 0.1.0-alpha.4+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  flutter:
+    sdk: flutter
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+
+flutter:
+  uses-material-design: true

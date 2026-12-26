@@ -44,3 +44,8 @@ windows-sys = { version = "0.59", features = [
 name = "pilot-preview"
 path = "src/bin/pilot_preview.rs"
 required-features = ["preview-server"]
+
+[[bin]]
+name = "pilot-daemon"
+path = "src/bin/pilot_daemon.rs"
+required-features = ["preview-server"]
