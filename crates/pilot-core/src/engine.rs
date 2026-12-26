@@ -37,6 +37,8 @@ pub struct EngineStatus {
     pub uptime_secs: u64,
     pub controller_addr: Option<String>,
     pub pid: Option<u32>,
+    #[serde(default)]
+    pub job_object_active: bool,
     pub last_error: Option<String>,
 }
 
@@ -193,10 +195,77 @@ pub fn locate_mihomo_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     None
 }
 
+#[cfg(windows)]
+struct WinJobObject(windows_sys::Win32::Foundation::HANDLE);
+
+#[cfg(windows)]
+unsafe impl Send for WinJobObject {}
+#[cfg(windows)]
+unsafe impl Sync for WinJobObject {}
+
+#[cfg(windows)]
+impl WinJobObject {
+    fn assign_pid(pid: u32) -> Option<Self> {
+        use windows_sys::Win32::Foundation::CloseHandle;
+        use windows_sys::Win32::System::JobObjects::{
+            AssignProcessToJobObject, CreateJobObjectW, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE,
+            JOBOBJECT_EXTENDED_LIMIT_INFORMATION, JobObjectExtendedLimitInformation,
+            SetInformationJobObject,
+        };
+        use windows_sys::Win32::System::Threading::{
+            OpenProcess, PROCESS_SET_QUOTA, PROCESS_TERMINATE,
+        };
+
+        unsafe {
+            let job = CreateJobObjectW(std::ptr::null(), std::ptr::null());
+            if job.is_null() {
+                return None;
+            }
+            let mut info: JOBOBJECT_EXTENDED_LIMIT_INFORMATION = std::mem::zeroed();
+            info.BasicLimitInformation.LimitFlags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+            let set_ok = SetInformationJobObject(
+                job,
+                JobObjectExtendedLimitInformation,
+                (&info as *const JOBOBJECT_EXTENDED_LIMIT_INFORMATION).cast(),
+                std::mem::size_of::<JOBOBJECT_EXTENDED_LIMIT_INFORMATION>() as u32,
+            );
+            if set_ok == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            let proc = OpenProcess(PROCESS_SET_QUOTA | PROCESS_TERMINATE, 0, pid);
+            if proc.is_null() {
+                CloseHandle(job);
+                return None;
+            }
+            let assigned = AssignProcessToJobObject(job, proc);
+            CloseHandle(proc);
+            if assigned == 0 {
+                CloseHandle(job);
+                return None;
+            }
+            Some(Self(job))
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for WinJobObject {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            unsafe {
+                windows_sys::Win32::Foundation::CloseHandle(self.0);
+            }
+        }
+    }
+}
+
 pub struct MihomoEngine {
     runtime_dir: PathBuf,
     binary_path: Option<PathBuf>,
     child: Option<Child>,
+    #[cfg(windows)]
+    job_object: Option<WinJobObject>,
     state: EngineState,
     version: Option<String>,
     mixed_port: u16,
@@ -219,6 +288,8 @@ impl MihomoEngine {
             runtime_dir,
             binary_path,
             child: None,
+            #[cfg(windows)]
+            job_object: None,
             state: EngineState::Stopped,
             version: None,
             mixed_port,
@@ -271,6 +342,10 @@ impl MihomoEngine {
             uptime_secs,
             controller_addr: self.controller_port.map(|p| format!("127.0.0.1:{p}")),
             pid: self.child.as_ref().and_then(Child::id),
+            #[cfg(windows)]
+            job_object_active: self.job_object.is_some(),
+            #[cfg(not(windows))]
+            job_object_active: false,
             last_error: self.last_error.clone(),
         }
     }
@@ -316,6 +391,10 @@ impl MihomoEngine {
         let child = cmd
             .spawn()
             .with_context(|| format!("spawn mihomo sidecar {:?}", bin))?;
+        #[cfg(windows)]
+        {
+            self.job_object = child.id().and_then(WinJobObject::assign_pid);
+        }
         self.child = Some(child);
 
         // Wait up to 6s for loopback external-controller /version health.
@@ -367,6 +446,10 @@ impl MihomoEngine {
         if let Some(mut child) = self.child.take() {
             let _ = child.kill().await;
             let _ = child.wait().await;
+        }
+        #[cfg(windows)]
+        {
+            self.job_object.take();
         }
         self.state = EngineState::Stopped;
         self.started_at = None;

@@ -13,7 +13,7 @@ preview-server = ["dep:axum"]
 anyhow = "1"
 axum = { version = "0.8", optional = true }
 base64 = "0.22"
-ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "79d9d486503b2c9c5f747591f238a64e0064bfa1" }
+ftlnav-spec = { git = "https://github.com/ftlnav/ftlnav-spec", rev = "720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877" }
 hex = "0.4"
 reqwest = { version = "0.12", default-features = false, features = ["rustls-tls", "json"] }
 ring = "0.17"
@@ -30,6 +30,7 @@ windows-sys = { version = "0.59", features = [
     "Win32_Foundation",
     "Win32_Security",
     "Win32_Security_Cryptography",
+    "Win32_System_JobObjects",
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Registry",

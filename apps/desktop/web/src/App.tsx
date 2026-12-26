@@ -42,9 +42,18 @@ import {
   type ServiceProbeItem,
   type StrategyGroupMiniItem,
 } from '@dashboard-collections/framework/cockpit'
+import {
+  AboutDiagnosticsModal,
+  DesktopStatusBar,
+  DesktopWindowFrame,
+  ServiceProbeDrawer,
+  observeSystemColor,
+  type EditableServiceProbeTarget,
+  type ServiceProbeDrawerRow,
+} from '@dashboard-collections/framework/desktop-chrome'
 import { GeoFlowMap, type GeoFlowArc, type GeoFlowNode } from '@dashboard-collections/framework/geo'
 import { EmptyState, StatusBadge } from '@dashboard-collections/framework/overlays'
-import { AppShell, type ShellNavItem } from '@dashboard-collections/framework/shell'
+import type { ShellNavItem } from '@dashboard-collections/framework/shell'
 import { DataTable, MetricCard, type DataTableColumn } from '@dashboard-collections/framework/table'
 import {
   pilotApi,
@@ -53,6 +62,7 @@ import {
   type PilotOverview,
   type PilotSettings,
   type ProxyNodeInfo,
+  type ServiceProbeEntry,
 } from './api/bridge.ts'
 import { pilotMessages, type PilotLocale } from './i18n/messages.ts'
 
@@ -131,6 +141,11 @@ export function App() {
   const [probingServices, setProbingServices] = useState(false)
   const [copiedLan, setCopiedLan] = useState(false)
   const [showTunElevatePrompt, setShowTunElevatePrompt] = useState(false)
+  const [probeDrawerOpen, setProbeDrawerOpen] = useState(false)
+  const [aboutOpen, setAboutOpen] = useState(false)
+  const [winMaximized, setWinMaximized] = useState(false)
+  const [winAlwaysOnTop, setWinAlwaysOnTop] = useState(false)
+  const [sysDark, setSysDark] = useState(true)
   const [errorMsg, setErrorMsg] = useState('')
   const [infoMsg, setInfoMsg] = useState('')
 
@@ -192,6 +207,59 @@ export function App() {
     return () => window.clearInterval(timer)
   }, [refreshAll])
 
+  // Native desktop startup: show hidden frameless window on first painted frame (zero white flash!)
+  useEffect(() => {
+    let cancelled = false
+    const raf = window.requestAnimationFrame(() => {
+      if (!cancelled) {
+        void pilotApi.windowShow()
+        void pilotApi.windowIsMaximized().then(setWinMaximized)
+      }
+    })
+    return () => {
+      cancelled = true
+      window.cancelAnimationFrame(raf)
+    }
+  }, [])
+
+  // Native WebView2 desktop lockdown: disable browser context menu / F5 / zoom, wire Ctrl+1..6 & Ctrl+,
+  useEffect(() => {
+    const onContextMenu = (e: MouseEvent) => {
+      const target = e.target as HTMLElement | null
+      if (target?.closest('input, textarea, [contenteditable="true"], .pilot-selectable')) return
+      e.preventDefault()
+    }
+    const onKeyDown = (e: KeyboardEvent) => {
+      const key = e.key.toLowerCase()
+      if (e.key === 'F5' || ((e.ctrlKey || e.metaKey) && (key === 'r' || key === '+' || key === '-' || key === '='))) {
+        e.preventDefault()
+        return
+      }
+      if ((e.ctrlKey || e.metaKey) && !e.altKey) {
+        const tabByDigit: Record<string, PilotTab> = {
+          '1': 'dashboard',
+          '2': 'proxies',
+          '3': 'profiles',
+          '4': 'connections',
+          '5': 'tools',
+          '6': 'settings',
+          ',': 'settings',
+        }
+        const nextTab = tabByDigit[e.key]
+        if (nextTab) {
+          e.preventDefault()
+          setActiveTab(nextTab)
+        }
+      }
+    }
+    window.addEventListener('contextmenu', onContextMenu)
+    window.addEventListener('keydown', onKeyDown)
+    return () => {
+      window.removeEventListener('contextmenu', onContextMenu)
+      window.removeEventListener('keydown', onKeyDown)
+    }
+  }, [])
+
   // Auto-trigger real Exit IP + Service Probes once when engine transitions Stopped -> Running
   const isRunning = overview?.engine.state === 'running'
   useEffect(() => {
@@ -209,12 +277,18 @@ export function App() {
   const isZh = locale === 'zh-CN'
   const skin: SkinId = overview?.settings.skin ?? 'command-deck'
   const themeMode = overview?.settings.theme_mode ?? 'dark'
+  const resolvedTheme = themeMode === 'system' ? (sysDark ? 'dark' : 'light') : themeMode
 
-  // Sync active themeMode and skin onto document root so framework Light/OLED/Flight-HUD CSS variables apply globally.
   useEffect(() => {
-    document.documentElement.dataset.theme = themeMode
+    if (themeMode !== 'system') return
+    return observeSystemColor(setSysDark)
+  }, [themeMode])
+
+  // Sync active resolved theme and skin onto document root so framework Light/OLED/Flight-HUD CSS variables apply globally.
+  useEffect(() => {
+    document.documentElement.dataset.theme = resolvedTheme
     document.documentElement.dataset.skin = skin
-  }, [themeMode, skin])
+  }, [resolvedTheme, skin])
 
   const runAction = async (fn: () => Promise<void>, successNote?: string) => {
     setBusy(true)
@@ -331,26 +405,117 @@ export function App() {
   const peakUp = splitRate(overview?.telemetry.peak_upload_bps ?? 0)
   const peakDown = splitRate(overview?.telemetry.peak_download_bps ?? 0)
 
-  // Service probes mapped to framework ServiceProbeItem
-  const serviceProbeItems: ServiceProbeItem[] = useMemo(() => {
-    const results = overview?.service_probes ?? []
-    if (results.length > 0) {
-      return results.slice(0, 3).map(r => ({
-        id: r.id,
-        label: r.name,
-        badgeText: r.name.slice(0, 1).toUpperCase(),
-        latencyMs: r.latency_ms,
-        status: !r.ok ? 'fail' : (r.latency_ms ?? 0) > 800 ? 'slow' : 'ok',
-        statusText: !r.ok ? t.probeFailed : undefined,
-      }))
+  // Full 13+ synced service probe catalog + live results merged cleanly
+  const probeCatalog: ServiceProbeEntry[] = useMemo(() => {
+    if (overview?.service_probes_catalog && overview.service_probes_catalog.length > 0) {
+      return overview.service_probes_catalog
     }
-    const hubLabel = activeProfile?.paired_hub ? 'FTL Hub' : 'Cloudflare'
     return [
-      { id: 'google', label: 'Google', badgeText: 'G', status: 'pending', statusText: t.probeIdle },
-      { id: 'github', label: 'GitHub', badgeText: 'GH', status: 'pending', statusText: t.probeIdle },
-      { id: 'third', label: hubLabel, badgeText: 'F', status: 'pending', statusText: t.probeIdle },
+      { id: 'google', name: 'Google', url: 'https://www.gstatic.com/generate_204', icon_key: 'google', pinned: true, enabled: true },
+      { id: 'github', name: 'GitHub', url: 'https://github.com/favicon.ico', icon_key: 'github', pinned: true, enabled: true },
+      { id: 'youtube', name: 'YouTube', url: 'https://www.youtube.com/generate_204', icon_key: 'youtube', pinned: true, enabled: true },
+      { id: 'chatgpt', name: 'ChatGPT', url: 'https://chatgpt.com/cdn-cgi/trace', icon_key: 'chatgpt', pinned: false, enabled: true },
+      { id: 'claude', name: 'Claude', url: 'https://claude.ai/', icon_key: 'claude', pinned: false, enabled: true },
+      { id: 'gemini', name: 'Gemini', url: 'https://gemini.google.com/', icon_key: 'gemini', pinned: false, enabled: true },
+      { id: 'netflix', name: 'Netflix', url: 'https://www.netflix.com/', icon_key: 'netflix', pinned: false, enabled: true },
+      { id: 'disney', name: 'Disney+', url: 'https://www.disneyplus.com/', icon_key: 'disney', pinned: false, enabled: true },
+      { id: 'prime-video', name: 'Prime Video', url: 'https://www.primevideo.com/', icon_key: 'prime', pinned: false, enabled: true },
+      { id: 'spotify', name: 'Spotify', url: 'https://open.spotify.com/', icon_key: 'spotify', pinned: false, enabled: true },
+      { id: 'tiktok', name: 'TikTok', url: 'https://www.tiktok.com/', icon_key: 'tiktok', pinned: false, enabled: true },
+      { id: 'discord', name: 'Discord', url: 'https://discord.com/api/v10/gateway', icon_key: 'discord', pinned: false, enabled: true },
+      { id: 'bilibili', name: 'Bilibili', url: 'https://api.bilibili.com/x/web-interface/nav', icon_key: 'bilibili', pinned: false, enabled: true },
     ]
-  }, [overview?.service_probes, activeProfile?.paired_hub, t.probeFailed, t.probeIdle])
+  }, [overview?.service_probes_catalog])
+
+  const probeResultById = useMemo(() => {
+    const m = new Map<string, (typeof overview extends null ? never : NonNullable<typeof overview>['service_probes'][number])>()
+    for (const r of overview?.service_probes ?? []) m.set(r.id, r)
+    return m
+  }, [overview?.service_probes])
+
+  const serviceProbeDrawerRows: ServiceProbeDrawerRow[] = useMemo(
+    () =>
+      probeCatalog
+        .filter(e => e.enabled)
+        .map(entry => {
+          const r = probeResultById.get(entry.id)
+          const badge = entry.name.slice(0, 2).toUpperCase()
+          if (!r) {
+            return {
+              id: entry.id,
+              name: entry.name,
+              url: entry.url,
+              badgeText: badge,
+              status: 'idle',
+              detailText: '—',
+              statusText: t.probeIdle,
+              pinned: entry.pinned,
+              enabled: entry.enabled,
+            }
+          }
+          const detail = r.exit_ip
+            ? `${r.exit_country ? `${r.exit_country} ` : ''}${r.exit_ip}`
+            : r.error ?? '—'
+          return {
+            id: entry.id,
+            name: entry.name,
+            url: entry.url,
+            badgeText: badge,
+            latencyMs: r.latency_ms,
+            status: !r.ok ? 'fail' : (r.latency_ms ?? 0) > 800 ? 'slow' : 'ok',
+            detailText: detail,
+            statusText: !r.ok ? t.probeFailed : undefined,
+            pinned: entry.pinned,
+            enabled: entry.enabled,
+          }
+        }),
+    [probeCatalog, probeResultById, t.probeIdle, t.probeFailed],
+  )
+
+  const editableProbeTargets: EditableServiceProbeTarget[] = useMemo(
+    () =>
+      probeCatalog.map(e => ({
+        id: e.id,
+        name: e.name,
+        url: e.url,
+        iconKey: e.icon_key ?? undefined,
+        pinned: e.pinned,
+        enabled: e.enabled,
+      })),
+    [probeCatalog],
+  )
+
+  // Dashboard Service Health compact card shows pinned services (or first 3 enabled)
+  const serviceProbeItems: ServiceProbeItem[] = useMemo(() => {
+    const pinned = serviceProbeDrawerRows.filter(r => r.pinned)
+    const slice = (pinned.length > 0 ? pinned : serviceProbeDrawerRows).slice(0, 3)
+    return slice.map(r => ({
+      id: r.id,
+      label: r.name,
+      badgeText: r.badgeText,
+      latencyMs: r.latencyMs,
+      status: r.status === 'idle' ? 'pending' : r.status,
+      statusText: r.statusText,
+    }))
+  }, [serviceProbeDrawerRows])
+
+  const probeSyncStatusText = useMemo(() => {
+    const raw = overview?.service_probes_sync_status ?? ''
+    const rev = overview?.service_probes_revision ?? 0
+    if (raw.startsWith('synced_hub_rev_')) {
+      return isZh
+        ? `已与 FTL Hub 多端同步 · rev #${rev} (${probeCatalog.length} 项)`
+        : `Synced with FTL Hub · rev #${rev} (${probeCatalog.length} targets)`
+    }
+    if (raw.startsWith('local_only_hub_err')) {
+      return isZh
+        ? `本机已保存 (Hub 同步待重试) · ${probeCatalog.length} 项`
+        : `Saved locally (Hub sync pending) · ${probeCatalog.length} targets`
+    }
+    return isZh
+      ? `本地配置 (${probeCatalog.length} 项) · 配对 Hub 后自动多端同步`
+      : `Local catalog (${probeCatalog.length} targets) · Auto-syncs when paired with Hub`
+  }, [overview?.service_probes_sync_status, overview?.service_probes_revision, probeCatalog.length, isZh])
 
   // Strategy group mini items for Row 4 Right
   const strategyMiniItems: StrategyGroupMiniItem[] = useMemo(
@@ -493,10 +658,86 @@ export function App() {
 
   const brand = (
     <div className="pilot-brand" data-testid="pilot-brand">
-      <Compass size={17} />
+      <Compass size={15} />
       <span>{t.appName}</span>
-      <span className="pilot-brand-badge">v{overview?.version ?? '0.1.0-alpha.2'}</span>
+      <span className="pilot-brand-badge">v{overview?.version ?? '0.1.0-alpha.4'}</span>
     </div>
+  )
+
+  const statusBar = (
+    <DesktopStatusBar
+      left={
+        <>
+          <span className="dc-dt-status-item">
+            <span className="dc-dt-status-dot" data-tone={isRunning ? 'ok' : overview?.engine.state === 'error' ? 'err' : 'idle'} />
+            <span>{isRunning ? t.running : t.stopped}</span>
+          </span>
+          <span className="dc-dt-status-sep" />
+          <span className="dc-dt-status-item">
+            {overview?.engine.version ?? 'mihomo'} · :{overview?.settings.mixed_port ?? 17890}
+          </span>
+          {overview?.engine.job_object_active && (
+            <>
+              <span className="dc-dt-status-sep" />
+              <span className="dc-dt-status-item" title="Win32 Job Object Kill-on-Close Active">
+                JobGuard
+              </span>
+            </>
+          )}
+        </>
+      }
+      center={
+        <>
+          <span className="dc-dt-status-item">
+            ↑ {upSplit.num} {upSplit.unit} · ↓ {downSplit.num} {downSplit.unit}
+          </span>
+          <span className="dc-dt-status-sep" />
+          <span className="dc-dt-status-item">
+            {overview?.telemetry.active_connections ?? 0} {t.tabLiveConns} (P:
+            {overview?.telemetry.totals.proxy_connections ?? 0} D:
+            {overview?.telemetry.totals.direct_connections ?? 0})
+          </span>
+        </>
+      }
+      right={
+        <>
+          <button
+            type="button"
+            className="dc-dt-status-btn"
+            data-testid="statusbar-probes-btn"
+            onClick={() => setProbeDrawerOpen(true)}
+          >
+            <ShieldCheck size={11} />
+            <span>
+              {t.serviceStatusTitle} ({probeCatalog.filter(p => p.enabled).length})
+            </span>
+          </button>
+          <span className="dc-dt-status-sep" />
+          <button
+            type="button"
+            className="dc-dt-status-btn"
+            data-testid="statusbar-about-btn"
+            onClick={() => setAboutOpen(true)}
+          >
+            <span>v{overview?.version ?? '0.1.0-alpha.4'}</span>
+          </button>
+        </>
+      }
+    />
+  )
+
+  const aboutFacts = useMemo<ReadonlyArray<readonly [string, string]>>(
+    () => [
+      ['Version', `v${overview?.version ?? '0.1.0-alpha.4'} (${overview?.license ?? 'GPL-3.0-only'})`],
+      ['Proxy Core', `${overview?.engine.version ?? 'mihomo'} (PID ${overview?.engine.pid ?? '—'})`],
+      ['Win32 Job Guard', overview?.engine.job_object_active ? 'Active (KILL_ON_JOB_CLOSE)' : 'Standby'],
+      ['Storage Backend', `${overview?.storage_backend ?? '—'} · ${overview?.data_dir ?? ''}`],
+      ['LAN / Mixed Port', `${overview?.lan_ip ?? '127.0.0.1'}:${overview?.settings.mixed_port ?? 17890}`],
+      ['TUN / Wintun', `${overview?.tun_admin_available ? 'Admin OK' : 'Standard User'} · ${overview?.wintun_present ? 'wintun.dll ready' : 'missing'}`],
+      ['Offline GeoIP', overview?.geoip_mmdb_loaded ? (overview.geoip_mmdb_path ?? 'Loaded') : 'Prefix Fallback'],
+      ['Service Probes Sync', probeSyncStatusText],
+    ],
+    [overview, probeSyncStatusText],
   )
 
   const exitInfo = overview?.exit_ip
@@ -599,14 +840,23 @@ export function App() {
   )
 
   return (
-    <AppShell
+    <DesktopWindowFrame
       layout={mapSkinToLayout(skin)}
       skinId={skin}
-      motion="standard"
-      density="compact"
       themeMode={themeMode}
       brand={brand}
-      headerActions={headerActions}
+      title={t.appName}
+      titlebarActions={headerActions}
+      windowCaption={{
+        maximized: winMaximized,
+        alwaysOnTop: winAlwaysOnTop,
+        onStartDrag: () => void pilotApi.windowStartDrag(),
+        onMinimize: () => void pilotApi.windowMinimize(),
+        onToggleMaximize: () => void pilotApi.windowToggleMaximize().then(setWinMaximized),
+        onClose: () => void pilotApi.windowClose(),
+        onToggleAlwaysOnTop: () =>
+          void pilotApi.windowSetAlwaysOnTop(!winAlwaysOnTop).then(setWinAlwaysOnTop),
+      }}
       navItems={navItems}
       activeNavId={activeTab}
       onSelectNav={id => setActiveTab(id as PilotTab)}
@@ -619,8 +869,7 @@ export function App() {
       onSidebarCollapsedChange={setSidebarCollapsed}
       collapseSidebarLabel={t.collapseSidebar}
       expandSidebarLabel={t.expandSidebar}
-      menuLabel={t.menuLabel}
-      closeMenuLabel={t.close}
+      statusBar={statusBar}
     >
       <div className="pilot-page" data-testid={`pilot-view-${activeTab}`} data-skin={skin}>
         {errorMsg && (
@@ -952,7 +1201,7 @@ export function App() {
                 </div>
               </section>
 
-              {/* 3C: Service Health Probes (Google / GitHub / FTL Hub or Cloudflare) */}
+              {/* 3C: Service Health Probes (Pinned top 3 + slide-over 13+ editable synced drawer) */}
               <ServiceProbeCard
                 testId="cockpit-service-probes"
                 title={t.serviceStatusTitle}
@@ -960,6 +1209,7 @@ export function App() {
                 items={serviceProbeItems}
                 refreshing={probingServices}
                 onRefresh={() => void handleRefreshProbes()}
+                onOpenDrawer={() => setProbeDrawerOpen(true)}
               />
 
               {/* 3D: Dual Memory Split (App RSS + Mihomo Core RSS) + FTL P/D/R footer */}
@@ -1789,6 +2039,7 @@ export function App() {
                     }
                     data-testid="setting-theme-select"
                   >
+                    <option value="system">{t.themeSystem}</option>
                     <option value="dark">{isZh ? '深色 (Dark)' : 'Dark'}</option>
                     <option value="oled">{isZh ? 'OLED 纯黑' : 'OLED Black'}</option>
                     <option value="light">{isZh ? '浅色 (Light)' : 'Light'}</option>
@@ -1857,6 +2108,14 @@ export function App() {
                 <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem' }}>
                   <input
                     type="checkbox"
+                    checked={settingsDraft.close_to_tray ?? true}
+                    onChange={e => setSettingsDraft({ ...settingsDraft, close_to_tray: e.target.checked })}
+                  />
+                  <span>{t.closeToTrayLabel}</span>
+                </label>
+                <label style={{ display: 'flex', alignItems: 'center', gap: 8, fontSize: '0.82rem' }}>
+                  <input
+                    type="checkbox"
                     checked={settingsDraft.auto_start}
                     onChange={e => setSettingsDraft({ ...settingsDraft, auto_start: e.target.checked })}
                   />
@@ -1901,6 +2160,62 @@ export function App() {
           </section>
         )}
       </div>
-    </AppShell>
+
+      {/* Right-Side Slide-Over Service Status Drawer (13+ FlClash-parity & Hub-synced editable catalog) */}
+      <ServiceProbeDrawer
+        open={probeDrawerOpen}
+        title={t.serviceStatusTitle}
+        rows={serviceProbeDrawerRows}
+        targets={editableProbeTargets}
+        testing={probingServices}
+        syncStatusText={probeSyncStatusText}
+        testAllLabel={t.probeTestAll}
+        editLabel={t.probeEdit}
+        doneLabel={t.probeDone}
+        addLabel={t.probeAdd}
+        resetLabel={t.probeReset}
+        saveLabel={t.probeSaveSync}
+        closeLabel={t.close}
+        idleText={t.probeIdle}
+        failText={t.probeFailed}
+        onClose={() => setProbeDrawerOpen(false)}
+        onTestAll={() => void handleRefreshProbes()}
+        onTestOne={id => {
+          void pilotApi
+            .probeSingleService(id)
+            .then(() => refreshAll())
+            .catch(err => setErrorMsg(err instanceof Error ? err.message : String(err)))
+        }}
+        onSaveTargets={async nextTargets => {
+          const payload: ServiceProbeEntry[] = nextTargets.map(t => ({
+            id: t.id,
+            name: t.name,
+            url: t.url,
+            icon_key: t.iconKey ?? null,
+            pinned: Boolean(t.pinned),
+            enabled: t.enabled ?? true,
+          }))
+          await pilotApi.saveServiceProbes(payload)
+          await refreshAll()
+        }}
+        onResetDefaults={async () => {
+          await pilotApi.resetServiceProbes()
+          await refreshAll()
+        }}
+      />
+
+      {/* Native About & Diagnostics Modal */}
+      <AboutDiagnosticsModal
+        open={aboutOpen}
+        name={t.appName}
+        version={overview?.version ?? '0.1.0-alpha.4'}
+        edition={t.aboutTitle}
+        facts={aboutFacts}
+        copyLabel={t.copyDiagnostics}
+        copiedLabel={t.copied}
+        closeLabel={t.close}
+        onClose={() => setAboutOpen(false)}
+      />
+    </DesktopWindowFrame>
   )
 }

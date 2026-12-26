@@ -1,22 +1,29 @@
 #![cfg_attr(not(debug_assertions), windows_subsystem = "windows")]
 
 use ftlnav_pilot_core::engine::{EngineStatus, ProxyNodeInfo};
-use ftlnav_pilot_core::network::{ExitIpInfo, ServiceProbeResult};
+use ftlnav_pilot_core::network::{ExitIpInfo, ServiceProbeEntry, ServiceProbeResult};
 use ftlnav_pilot_core::pairing::PairingNetworkOptions;
 use ftlnav_pilot_core::profiles::ProfileEntry;
 use ftlnav_pilot_core::system_proxy::SystemProxyStatus;
 use ftlnav_pilot_core::telemetry::LogEntry;
-use ftlnav_pilot_core::{PendingPairingSummary, PilotCore, PilotOverview, PilotSettings};
+use ftlnav_pilot_core::{
+    PendingPairingSummary, PilotCore, PilotOverview, PilotSettings, WindowBounds,
+};
 use std::collections::BTreeMap;
-use std::net::TcpListener;
+use std::io::Write as _;
+use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use tauri::menu::{Menu, MenuItem};
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, State};
+use tauri::{AppHandle, Manager, PhysicalPosition, PhysicalSize, State, WindowEvent};
 use uuid::Uuid;
 
 #[derive(Clone)]
 struct InstanceLockState(Arc<Mutex<Option<TcpListener>>>);
+
+#[derive(Clone)]
+struct CloseToTrayFlag(Arc<AtomicBool>);
 
 fn err_str(e: impl std::fmt::Display) -> String {
     e.to_string()
@@ -42,9 +49,12 @@ async fn pilot_clear_logs(core: State<'_, PilotCore>) -> Result<(), String> {
 #[tauri::command]
 async fn pilot_update_settings(
     core: State<'_, PilotCore>,
+    close_flag: State<'_, CloseToTrayFlag>,
     settings: PilotSettings,
 ) -> Result<PilotSettings, String> {
-    core.update_settings(settings).await.map_err(err_str)
+    let saved = core.update_settings(settings).await.map_err(err_str)?;
+    close_flag.0.store(saved.close_to_tray, Ordering::Relaxed);
+    Ok(saved)
 }
 
 #[tauri::command]
@@ -112,6 +122,116 @@ async fn pilot_refresh_probes(
     core: State<'_, PilotCore>,
 ) -> Result<Vec<ServiceProbeResult>, String> {
     core.refresh_service_probes().await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_probe_single_service(
+    core: State<'_, PilotCore>,
+    id: String,
+) -> Result<ServiceProbeResult, String> {
+    core.probe_single_service(&id).await.map_err(err_str)
+}
+
+#[tauri::command]
+async fn pilot_save_service_probes(
+    core: State<'_, PilotCore>,
+    service_probes: Vec<ServiceProbeEntry>,
+) -> Result<serde_json::Value, String> {
+    let (probes, revision, sync_status) = core
+        .save_service_probes(service_probes)
+        .await
+        .map_err(err_str)?;
+    Ok(serde_json::json!({
+        "service_probes": probes,
+        "revision": revision,
+        "sync_status": sync_status,
+    }))
+}
+
+#[tauri::command]
+async fn pilot_reset_service_probes(
+    core: State<'_, PilotCore>,
+) -> Result<serde_json::Value, String> {
+    let (probes, revision, sync_status) = core.reset_service_probes().await.map_err(err_str)?;
+    Ok(serde_json::json!({
+        "service_probes": probes,
+        "revision": revision,
+        "sync_status": sync_status,
+    }))
+}
+
+#[tauri::command]
+fn pilot_window_show(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let _ = window.show();
+        let _ = window.set_focus();
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn pilot_window_start_drag(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        window.start_dragging().map_err(err_str)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn pilot_window_minimize(app: AppHandle) -> Result<(), String> {
+    if let Some(window) = app.get_webview_window("main") {
+        window.minimize().map_err(err_str)?;
+    }
+    Ok(())
+}
+
+#[tauri::command]
+fn pilot_window_toggle_maximize(app: AppHandle) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window("main") {
+        let is_max = window.is_maximized().unwrap_or(false);
+        if is_max {
+            window.unmaximize().map_err(err_str)?;
+            return Ok(false);
+        } else {
+            window.maximize().map_err(err_str)?;
+            return Ok(true);
+        }
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn pilot_window_is_maximized(app: AppHandle) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window("main") {
+        return Ok(window.is_maximized().unwrap_or(false));
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+fn pilot_window_set_always_on_top(app: AppHandle, enabled: bool) -> Result<bool, String> {
+    if let Some(window) = app.get_webview_window("main") {
+        window.set_always_on_top(enabled).map_err(err_str)?;
+        return Ok(enabled);
+    }
+    Ok(false)
+}
+
+#[tauri::command]
+async fn pilot_window_close(
+    app: AppHandle,
+    core: State<'_, PilotCore>,
+    close_flag: State<'_, CloseToTrayFlag>,
+) -> Result<(), String> {
+    if close_flag.0.load(Ordering::Relaxed) {
+        if let Some(window) = app.get_webview_window("main") {
+            let _ = window.hide();
+        }
+        return Ok(());
+    }
+    let _ = core.stop_engine().await;
+    app.exit(0);
+    Ok(())
 }
 
 #[tauri::command]
@@ -267,33 +387,55 @@ fn show_main(app: &AppHandle) {
     }
 }
 
-fn acquire_single_instance_lock() -> Option<std::net::TcpListener> {
-    // Bind a dedicated local-only loopback single-instance sentinel socket on a deterministic
-    // high unprivileged port so a second desktop launch exits cleanly without racing Mihomo.
-    let port: u16 = std::env::var("FTLNAV_PILOT_INSTANCE_LOCK_PORT")
+fn instance_lock_port() -> u16 {
+    std::env::var("FTLNAV_PILOT_INSTANCE_LOCK_PORT")
         .ok()
         .and_then(|v| v.parse().ok())
-        .unwrap_or(48791);
-    std::net::TcpListener::bind(("127.0.0.1", port)).ok()
+        .unwrap_or(48791)
+}
+
+fn acquire_single_instance_lock() -> Option<std::net::TcpListener> {
+    let port = instance_lock_port();
+    if let Ok(listener) = std::net::TcpListener::bind(("127.0.0.1", port)) {
+        return Some(listener);
+    }
+    // Second launch: nudge the already-running Pilot instance to show & focus its main window.
+    if let Ok(mut stream) = TcpStream::connect(("127.0.0.1", port)) {
+        let _ = stream.write_all(b"WAKE\n");
+        let _ = stream.flush();
+    }
+    None
 }
 
 fn main() {
     let enable_tun_arg = std::env::args().any(|a| a == "--enable-tun");
-    let single_instance_guard = match acquire_single_instance_lock() {
-        Some(guard) => InstanceLockState(Arc::new(Mutex::new(Some(guard)))),
+    let single_instance_listener = match acquire_single_instance_lock() {
+        Some(listener) => listener,
         None => {
-            eprintln!("FTL Nav Pilot is already running.");
+            eprintln!("FTL Nav Pilot is already running; sent WAKE signal.");
             std::process::exit(0);
         }
     };
+    let wake_listener = single_instance_listener.try_clone().ok();
+    let single_instance_guard =
+        InstanceLockState(Arc::new(Mutex::new(Some(single_instance_listener))));
     let core = PilotCore::open(None).expect("open FTL Nav Pilot core");
+    let initial_overview = tauri::async_runtime::block_on(core.overview());
+    let close_to_tray = CloseToTrayFlag(Arc::new(AtomicBool::new(
+        initial_overview.settings.close_to_tray,
+    )));
+    let initial_bounds = initial_overview.settings.window_bounds.clone();
     let boot_core = core.clone();
     let poller = core.clone();
     let tray_core = core.clone();
+    let close_core = core.clone();
+    let close_flag_evt = close_to_tray.clone();
+    let bounds_core = core.clone();
 
     tauri::Builder::default()
         .manage(core)
         .manage(single_instance_guard)
+        .manage(close_to_tray)
         .invoke_handler(tauri::generate_handler![
             pilot_overview,
             pilot_logs,
@@ -307,6 +449,16 @@ fn main() {
             pilot_set_dns_capture,
             pilot_refresh_exit_ip,
             pilot_refresh_probes,
+            pilot_probe_single_service,
+            pilot_save_service_probes,
+            pilot_reset_service_probes,
+            pilot_window_show,
+            pilot_window_start_drag,
+            pilot_window_minimize,
+            pilot_window_toggle_maximize,
+            pilot_window_is_maximized,
+            pilot_window_set_always_on_top,
+            pilot_window_close,
             pilot_batch_test_delays,
             pilot_start_engine,
             pilot_stop_engine,
@@ -326,7 +478,80 @@ fn main() {
             pilot_sync_profile,
             pilot_delete_profile,
         ])
+        .on_window_event(move |window, event| match event {
+            WindowEvent::CloseRequested { api, .. } => {
+                if close_flag_evt.0.load(Ordering::Relaxed) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                } else {
+                    let c = close_core.clone();
+                    tauri::async_runtime::block_on(async move {
+                        let _ = c.stop_engine().await;
+                    });
+                }
+            }
+            WindowEvent::Moved(_) | WindowEvent::Resized(_) => {
+                if let (Ok(size), Ok(pos)) = (window.outer_size(), window.outer_position())
+                    && size.width >= 800
+                    && size.height >= 540
+                {
+                    let maximized = window.is_maximized().unwrap_or(false);
+                    let b = WindowBounds {
+                        width: size.width,
+                        height: size.height,
+                        x: pos.x,
+                        y: pos.y,
+                        maximized,
+                    };
+                    let c = bounds_core.clone();
+                    tauri::async_runtime::spawn(async move {
+                        let _ = c.save_window_bounds(b).await;
+                    });
+                }
+            }
+            _ => {}
+        })
         .setup(move |app| {
+            // Restore persisted window geometry safely clamped to active monitor work area.
+            if let Some(window) = app.get_webview_window("main") {
+                if let Some(b) = initial_bounds {
+                    if b.width >= 960 && b.height >= 640 && b.width <= 3840 && b.height <= 2160 {
+                        let _ = window.set_size(PhysicalSize::new(b.width, b.height));
+                    }
+                    if b.x > -2000 && b.x < 6000 && b.y > -2000 && b.y < 4000 {
+                        let _ = window.set_position(PhysicalPosition::new(b.x, b.y));
+                    }
+                    if b.maximized {
+                        let _ = window.maximize();
+                    }
+                }
+                // Fallback safety timer: guarantee the window becomes visible even if frontend takes >1.5s.
+                let fallback_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    tokio::time::sleep(std::time::Duration::from_millis(1500)).await;
+                    if let Some(w) = fallback_app.get_webview_window("main")
+                        && !w.is_visible().unwrap_or(true)
+                    {
+                        let _ = w.show();
+                    }
+                });
+            }
+
+            // Listen for single-instance WAKE signals from subsequent desktop launches.
+            if let Some(std_listener) = wake_listener {
+                let _ = std_listener.set_nonblocking(true);
+                let wake_app = app.handle().clone();
+                tauri::async_runtime::spawn(async move {
+                    if let Ok(listener) = tokio::net::TcpListener::from_std(std_listener) {
+                        loop {
+                            if let Ok((_stream, _)) = listener.accept().await {
+                                show_main(&wake_app);
+                            }
+                        }
+                    }
+                });
+            }
+
             if enable_tun_arg {
                 tauri::async_runtime::spawn(async move {
                     let _ = boot_core.set_tun(true).await;

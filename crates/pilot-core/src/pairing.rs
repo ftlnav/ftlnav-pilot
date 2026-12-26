@@ -16,10 +16,10 @@ use ftlnav_spec::native_pairing::{
     BeginFrame, CONFIG_PATH, ChallengeFrame, ConfigFetchResponse, DeviceRef, ErrorFrame,
     FinishFrame, HubRef, InvitationFrame, NATIVE_PAIRING_VERSION, NativePairingErrorCode,
     PAIR_BEGIN_PATH, PAIR_FINISH_PATH, PairedFrame, REPORT_PATH, ReadConfigFrame, ReportFrame,
-    ReportOutcome, RevisionFrame, SESSION_PATH, ScopeEntry, SessionFrame, SessionRequestFrame,
-    decode_invitation_carrier, generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8,
-    random_hex32, scope_sha256, sha256_hex, sign_frame, validate_canonical_origin, validate_hex32,
-    verify_frame,
+    ReportOutcome, RevisionFrame, SESSION_PATH, ScopeEntry, ServiceProbeEntry,
+    ServiceProbesSyncRequest, SessionFrame, SessionRequestFrame, decode_invitation_carrier,
+    generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8, random_hex32, scope_sha256,
+    sha256_hex, sign_frame, validate_canonical_origin, validate_hex32, verify_frame,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -111,6 +111,10 @@ pub struct VerifiedConfigBundle {
     pub group_naming_preset: Option<String>,
     pub subscription_id: Option<Uuid>,
     pub reapprove_at: i64,
+    #[serde(default)]
+    pub service_probes: Vec<ServiceProbeEntry>,
+    #[serde(default)]
+    pub service_probes_revision: u64,
 }
 
 pub fn now_unix() -> i64 {
@@ -519,9 +523,107 @@ pub async fn sync_paired_hub(
             group_naming_preset: payload.group_naming_preset,
             subscription_id: payload.subscription_id,
             reapprove_at: session.reapprove_at,
+            service_probes: payload.service_probes,
+            service_probes_revision: payload.service_probes_revision,
         },
         session,
     ))
+}
+
+/// Pushes an edited Service Probe catalog from a paired Pilot device back to the authoritative Hub
+/// (`POST /native/v1/service-probes`) using a fresh short-lived session and Ed25519 signature.
+pub async fn push_service_probes_to_hub(
+    store: &PrivateStore,
+    record: &PairedHubRecord,
+    service_probes: Vec<ServiceProbeEntry>,
+) -> Result<(Vec<ServiceProbeEntry>, u64)> {
+    let pkcs8 = store
+        .read_sealed(&record.key_file)?
+        .ok_or_else(|| anyhow!("missing sealed device private key {}", record.key_file))?;
+    let (kp, _) = keypair_from_pkcs8(&pkcs8).map_err(|e| anyhow!("load device keypair: {e}"))?;
+    let client = build_http_client(&record.net_opts)?;
+
+    let device_ref = DeviceRef {
+        hub: HubRef {
+            id: record.hub_id,
+            origin: record.hub_origin.clone(),
+        },
+        account_id: record.account_id,
+        device_id: record.device_id,
+    };
+
+    // 1. Acquire short-lived Hub session
+    let now = now_unix();
+    let s_nonce = random_hex32().map_err(|e| anyhow!("nonce: {e}"))?;
+    let mut sreq = SessionRequestFrame {
+        version: NATIVE_PAIRING_VERSION,
+        frame_type: "session_request".to_string(),
+        device: device_ref.clone(),
+        nonce: s_nonce.clone(),
+        expires_at: now + 45,
+        signature: String::new(),
+    };
+    sreq.signature = sign_frame(&sreq, &kp).map_err(|e| anyhow!("sign session_request: {e}"))?;
+    let session_url = format!("{}{SESSION_PATH}", record.hub_origin);
+    let sresp = client
+        .post(&session_url)
+        .json(&sreq)
+        .send()
+        .await
+        .with_context(|| format!("POST {session_url}"))?;
+    if !sresp.status().is_success() {
+        bail!(
+            "Hub rejected session request: {}",
+            decode_wire_error(sresp).await
+        );
+    }
+    let session: SessionFrame = sresp.json().await.context("decode SessionFrame")?;
+    verify_frame(&session, &session.signature, &record.hub_verify_key)
+        .map_err(|_| anyhow!("invalid_proof: Hub signature on SessionFrame failed"))?;
+    ensure!(
+        session.nonce == s_nonce && session.device == device_ref,
+        "invalid_proof: SessionFrame nonce or device mismatch"
+    );
+
+    // 2. Push signed ServiceProbesSyncRequest
+    let mut sync_req = ServiceProbesSyncRequest {
+        version: NATIVE_PAIRING_VERSION,
+        frame_type: "service_probes_sync".to_string(),
+        hub_id: record.hub_id,
+        device_id: record.device_id,
+        session_id: session.session_id,
+        issued_at: now_unix(),
+        nonce: random_hex32().map_err(|e| anyhow!("nonce: {e}"))?,
+        service_probes,
+        signature: String::new(),
+    };
+    sync_req.signature =
+        sign_frame(&sync_req, &kp).map_err(|e| anyhow!("sign service_probes_sync: {e}"))?;
+
+    let url = format!("{}/native/v1/service-probes", record.hub_origin);
+    let resp = client
+        .post(&url)
+        .json(&sync_req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        bail!(
+            "Hub rejected service probes sync: {}",
+            decode_wire_error(resp).await
+        );
+    }
+    let ack: serde_json::Value = resp.json().await.context("decode service_probes_ack")?;
+    let probes: Vec<ServiceProbeEntry> = ack
+        .get("service_probes")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let rev = ack
+        .get("service_probes_revision")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Ok((probes, rev))
 }
 
 pub async fn report_revision_outcome(

@@ -11,6 +11,7 @@ export interface EngineStatus {
   uptime_secs: number
   controller_addr: string | null
   pid: number | null
+  job_object_active?: boolean
   last_error: string | null
 }
 
@@ -18,6 +19,15 @@ export interface SystemProxyStatus {
   enabled_by_pilot: boolean
   guarded_disabled: boolean
   active_endpoint: string | null
+}
+
+export interface ServiceProbeEntry {
+  id: string
+  name: string
+  url: string
+  icon_key?: string | null
+  pinned: boolean
+  enabled: boolean
 }
 
 export interface ServiceProbeTarget {
@@ -30,11 +40,21 @@ export interface ServiceProbeResult {
   id: string
   name: string
   url: string
+  icon_key?: string | null
+  pinned?: boolean
   ok: boolean
   latency_ms: number | null
   status_code: number | null
+  exit_ip?: string | null
+  exit_country?: string | null
   error: string | null
   checked_at: number
+}
+
+export interface ServiceProbesSaveResult {
+  service_probes: ServiceProbeEntry[]
+  revision: number
+  sync_status: string
 }
 
 export interface ExitIpInfo {
@@ -64,12 +84,15 @@ export interface PilotSettings {
   tun_enabled: boolean
   dns_capture: boolean
   auto_start: boolean
+  close_to_tray: boolean
   geoip_mmdb_path: string | null
   exit_ip_mode: 'proxy' | 'direct'
   service_probe_targets: ServiceProbeTarget[]
+  service_probes: ServiceProbeEntry[]
+  service_probes_revision: number
   mihomo_binary_path: string | null
   skin: 'command-deck' | 'flight-hud' | 'classic' | 'minimal'
-  theme_mode: 'dark' | 'light' | 'oled'
+  theme_mode: 'system' | 'dark' | 'light' | 'oled'
   language: 'zh-CN' | 'en'
   delay_test_url: string
   poll_interval_ms: number
@@ -224,6 +247,9 @@ export interface PilotOverview {
   memory: MemorySplit
   exit_ip: ExitIpInfo | null
   service_probes: ServiceProbeResult[]
+  service_probes_catalog: ServiceProbeEntry[]
+  service_probes_revision: number
+  service_probes_sync_status: string
   engine: EngineStatus
   system_proxy: SystemProxyStatus
   settings: PilotSettings
@@ -364,6 +390,65 @@ export const pilotApi = {
       method: 'POST',
       body: '{}',
     })
+  },
+  async probeSingleService(id: string): Promise<ServiceProbeResult> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<ServiceProbeResult>('pilot_probe_single_service', { id })
+    return httpJson<ServiceProbeResult>(`/api/probes/${encodeURIComponent(id)}`, {
+      method: 'POST',
+      body: '{}',
+    })
+  },
+  async saveServiceProbes(serviceProbes: ServiceProbeEntry[]): Promise<ServiceProbesSaveResult> {
+    const invoke = getTauriInvoke()
+    if (invoke) {
+      return invoke<ServiceProbesSaveResult>('pilot_save_service_probes', {
+        serviceProbes,
+      })
+    }
+    return httpJson<ServiceProbesSaveResult>('/api/probes/catalog', {
+      method: 'PUT',
+      body: JSON.stringify({ service_probes: serviceProbes }),
+    })
+  },
+  async resetServiceProbes(): Promise<ServiceProbesSaveResult> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<ServiceProbesSaveResult>('pilot_reset_service_probes')
+    return httpJson<ServiceProbesSaveResult>('/api/probes/reset', {
+      method: 'POST',
+      body: '{}',
+    })
+  },
+  async windowShow(): Promise<void> {
+    const invoke = getTauriInvoke()
+    if (invoke) await invoke('pilot_window_show').catch(() => {})
+  },
+  async windowStartDrag(): Promise<void> {
+    const invoke = getTauriInvoke()
+    if (invoke) await invoke('pilot_window_start_drag').catch(() => {})
+  },
+  async windowMinimize(): Promise<void> {
+    const invoke = getTauriInvoke()
+    if (invoke) await invoke('pilot_window_minimize').catch(() => {})
+  },
+  async windowToggleMaximize(): Promise<boolean> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<boolean>('pilot_window_toggle_maximize').catch(() => false)
+    return false
+  },
+  async windowIsMaximized(): Promise<boolean> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<boolean>('pilot_window_is_maximized').catch(() => false)
+    return false
+  },
+  async windowSetAlwaysOnTop(enabled: boolean): Promise<boolean> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<boolean>('pilot_window_set_always_on_top', { enabled }).catch(() => enabled)
+    return enabled
+  },
+  async windowClose(): Promise<void> {
+    const invoke = getTauriInvoke()
+    if (invoke) await invoke('pilot_window_close').catch(() => {})
   },
   async startEngine(): Promise<EngineStatus> {
     const invoke = getTauriInvoke()
