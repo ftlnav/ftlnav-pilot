@@ -14,7 +14,7 @@ pub mod telemetry;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use engine::{EngineState, EngineStatus, MihomoEngine, ProxyNodeInfo};
-use ftlnav_spec::native_pairing::ReportOutcome;
+use ftlnav_spec::native_pairing::{ReportOutcome, ServiceProbeEntry, validate_service_probes};
 use network::{ExitIpInfo, MemorySplit, ServiceProbeResult, ServiceProbeTarget};
 use pairing::{PairingNetworkOptions, PendingPairing, now_unix};
 use profiles::{ProfileEntry, ProfileKind};
@@ -35,6 +35,20 @@ fn default_exit_ip_mode() -> String {
     "proxy".into()
 }
 
+fn default_true() -> bool {
+    true
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct WindowBounds {
+    pub width: u32,
+    pub height: u32,
+    pub x: i32,
+    pub y: i32,
+    #[serde(default)]
+    pub maximized: bool,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct PilotSettings {
     pub mixed_port: u16,
@@ -48,15 +62,23 @@ pub struct PilotSettings {
     pub dns_capture: bool,
     #[serde(default)]
     pub auto_start: bool,
+    #[serde(default = "default_true")]
+    pub close_to_tray: bool,
+    #[serde(default)]
+    pub window_bounds: Option<WindowBounds>,
     #[serde(default)]
     pub geoip_mmdb_path: Option<String>,
     #[serde(default = "default_exit_ip_mode")]
     pub exit_ip_mode: String, // "proxy" | "direct"
     #[serde(default)]
     pub service_probe_targets: Vec<ServiceProbeTarget>,
+    #[serde(default)]
+    pub service_probes: Vec<ServiceProbeEntry>,
+    #[serde(default)]
+    pub service_probes_revision: u64,
     pub mihomo_binary_path: Option<String>,
     pub skin: String,       // "command-deck" | "flight-hud" | "classic" | "minimal"
-    pub theme_mode: String, // "dark" | "light" | "oled"
+    pub theme_mode: String, // "system" | "dark" | "light" | "oled"
     pub language: String,   // "zh-CN" | "en"
     pub delay_test_url: String,
     pub poll_interval_ms: u64,
@@ -72,9 +94,13 @@ impl Default for PilotSettings {
             tun_enabled: false,
             dns_capture: false,
             auto_start: false,
+            close_to_tray: true,
+            window_bounds: None,
             geoip_mmdb_path: None,
             exit_ip_mode: "proxy".into(),
             service_probe_targets: Vec::new(),
+            service_probes: Vec::new(),
+            service_probes_revision: 0,
             mihomo_binary_path: None,
             skin: "command-deck".into(),
             theme_mode: "dark".into(),
@@ -101,6 +127,12 @@ pub struct PilotOverview {
     pub memory: MemorySplit,
     pub exit_ip: Option<ExitIpInfo>,
     pub service_probes: Vec<ServiceProbeResult>,
+    #[serde(default)]
+    pub service_probes_catalog: Vec<ServiceProbeEntry>,
+    #[serde(default)]
+    pub service_probes_revision: u64,
+    #[serde(default)]
+    pub service_probes_sync_status: String,
     pub engine: EngineStatus,
     pub system_proxy: SystemProxyStatus,
     pub settings: PilotSettings,
@@ -152,6 +184,7 @@ struct CoreState {
     last_core_memory_bytes: u64,
     exit_ip: Option<ExitIpInfo>,
     service_probes: Vec<ServiceProbeResult>,
+    service_probes_sync_status: String,
 }
 
 #[derive(Clone)]
@@ -224,6 +257,7 @@ impl PilotCore {
                 last_core_memory_bytes: 0,
                 exit_ip: None,
                 service_probes: Vec::new(),
+                service_probes_sync_status: "local_default".into(),
             })),
         })
     }
@@ -243,6 +277,18 @@ impl PilotCore {
         };
         let runtime_dir = st.store.root().join("runtime");
         let wintun = network::locate_wintun_dll(&runtime_dir);
+        let paired_origin = st
+            .profiles
+            .iter()
+            .find(|p| p.active)
+            .or_else(|| st.profiles.first())
+            .and_then(|p| p.paired_hub.as_ref())
+            .map(|h| h.hub_origin.as_str());
+        let catalog = if !st.settings.service_probes.is_empty() {
+            st.settings.service_probes.clone()
+        } else {
+            network::default_service_probes_catalog(paired_origin)
+        };
         PilotOverview {
             version: env!("CARGO_PKG_VERSION").into(),
             license: "GPL-3.0-only".into(),
@@ -266,6 +312,9 @@ impl PilotCore {
             },
             exit_ip: st.exit_ip.clone(),
             service_probes: st.service_probes.clone(),
+            service_probes_catalog: catalog,
+            service_probes_revision: st.settings.service_probes_revision,
+            service_probes_sync_status: st.service_probes_sync_status.clone(),
             engine: st.engine.status(),
             system_proxy: st.system_proxy.status(),
             settings: st.settings.clone(),
@@ -506,7 +555,7 @@ impl PilotCore {
     }
 
     pub async fn refresh_service_probes(&self) -> Result<Vec<ServiceProbeResult>> {
-        let (proxy_port, targets) = {
+        let (proxy_port, targets, exit_ip, exit_country) = {
             let st = self.inner.lock().await;
             let running = st.engine.status().state == EngineState::Running;
             let port = if running {
@@ -514,25 +563,159 @@ impl PilotCore {
             } else {
                 None
             };
-            let targets = if !st.settings.service_probe_targets.is_empty() {
-                st.settings.service_probe_targets.clone()
+            let paired_origin = st
+                .profiles
+                .iter()
+                .find(|p| p.active)
+                .or_else(|| st.profiles.first())
+                .and_then(|p| p.paired_hub.as_ref())
+                .map(|h| h.hub_origin.as_str());
+            let targets = if !st.settings.service_probes.is_empty() {
+                st.settings.service_probes.clone()
             } else {
-                let paired_origin = st
-                    .profiles
-                    .iter()
-                    .find(|p| p.active)
-                    .or_else(|| st.profiles.first())
-                    .and_then(|p| p.paired_hub.as_ref())
-                    .map(|h| h.hub_origin.as_str());
-                network::default_service_probes(paired_origin)
+                network::default_service_probes_catalog(paired_origin)
             };
-            (port, targets)
+            let ip = st.exit_ip.as_ref().and_then(|e| e.ip.clone());
+            let cc = st.exit_ip.as_ref().and_then(|e| e.country_code.clone());
+            (port, targets, ip, cc)
         };
 
-        let results = network::probe_services(proxy_port, &targets).await;
+        let results =
+            network::probe_services_catalog(proxy_port, &targets, exit_ip, exit_country).await;
         let mut st = self.inner.lock().await;
         st.service_probes = results.clone();
         Ok(results)
+    }
+
+    pub async fn probe_single_service(&self, id: &str) -> Result<ServiceProbeResult> {
+        let (proxy_port, target, exit_ip, exit_country) = {
+            let st = self.inner.lock().await;
+            let running = st.engine.status().state == EngineState::Running;
+            let port = if running {
+                Some(st.settings.mixed_port)
+            } else {
+                None
+            };
+            let paired_origin = st
+                .profiles
+                .iter()
+                .find(|p| p.active)
+                .or_else(|| st.profiles.first())
+                .and_then(|p| p.paired_hub.as_ref())
+                .map(|h| h.hub_origin.as_str());
+            let catalog = if !st.settings.service_probes.is_empty() {
+                st.settings.service_probes.clone()
+            } else {
+                network::default_service_probes_catalog(paired_origin)
+            };
+            let found = catalog
+                .into_iter()
+                .find(|e| e.id == id)
+                .ok_or_else(|| anyhow!("unknown service probe '{id}'"))?;
+            let ip = st.exit_ip.as_ref().and_then(|e| e.ip.clone());
+            let cc = st.exit_ip.as_ref().and_then(|e| e.country_code.clone());
+            (port, found, ip, cc)
+        };
+
+        let res = network::probe_single_service(proxy_port, &target, exit_ip, exit_country).await;
+        let mut st = self.inner.lock().await;
+        if let Some(existing) = st.service_probes.iter_mut().find(|r| r.id == res.id) {
+            *existing = res.clone();
+        } else {
+            st.service_probes.push(res.clone());
+        }
+        Ok(res)
+    }
+
+    pub async fn save_service_probes(
+        &self,
+        entries: Vec<ServiceProbeEntry>,
+    ) -> Result<(Vec<ServiceProbeEntry>, u64, String)> {
+        validate_service_probes(&entries).map_err(|_| {
+            anyhow!("invalid service probes (max 64 unique entries, https:// URLs)")
+        })?;
+        let normalized: Vec<ServiceProbeEntry> = entries
+            .into_iter()
+            .map(|e| ServiceProbeEntry {
+                id: e.id.trim().to_string(),
+                name: e.name.trim().to_string(),
+                url: e.url.trim().to_string(),
+                icon_key: e
+                    .icon_key
+                    .map(|s| s.trim().to_string())
+                    .filter(|s| !s.is_empty()),
+                pinned: e.pinned,
+                enabled: e.enabled,
+            })
+            .collect();
+
+        let (store, paired_hub_opt) = {
+            let mut st = self.inner.lock().await;
+            st.settings.service_probes = normalized.clone();
+            st.settings.service_probes_revision =
+                st.settings.service_probes_revision.saturating_add(1).max(1);
+            st.service_probes_sync_status = "local_saved".into();
+            st.store.write_json(SETTINGS_FILE, &st.settings)?;
+            let hub = st
+                .profiles
+                .iter()
+                .find(|p| p.active)
+                .or_else(|| st.profiles.first())
+                .and_then(|p| p.paired_hub.clone());
+            (st.store.clone(), hub)
+        };
+
+        if let Some(record) = paired_hub_opt {
+            match pairing::push_service_probes_to_hub(&store, &record, normalized.clone()).await {
+                Ok((synced, rev)) => {
+                    let mut st = self.inner.lock().await;
+                    if !synced.is_empty() {
+                        st.settings.service_probes = synced.clone();
+                    }
+                    st.settings.service_probes_revision = rev;
+                    st.service_probes_sync_status = format!("synced_hub_rev_{rev}");
+                    st.store.write_json(SETTINGS_FILE, &st.settings)?;
+                    return Ok((
+                        st.settings.service_probes.clone(),
+                        rev,
+                        st.service_probes_sync_status.clone(),
+                    ));
+                }
+                Err(err) => {
+                    let mut st = self.inner.lock().await;
+                    st.service_probes_sync_status = format!("local_only_hub_err: {err}");
+                    let rev = st.settings.service_probes_revision;
+                    return Ok((
+                        st.settings.service_probes.clone(),
+                        rev,
+                        st.service_probes_sync_status.clone(),
+                    ));
+                }
+            }
+        }
+
+        let st = self.inner.lock().await;
+        Ok((
+            if st.settings.service_probes.is_empty() {
+                network::default_service_probes_catalog(None)
+            } else {
+                st.settings.service_probes.clone()
+            },
+            st.settings.service_probes_revision,
+            st.service_probes_sync_status.clone(),
+        ))
+    }
+
+    pub async fn reset_service_probes(&self) -> Result<(Vec<ServiceProbeEntry>, u64, String)> {
+        let defaults = network::default_service_probes_catalog(None);
+        self.save_service_probes(defaults).await
+    }
+
+    pub async fn save_window_bounds(&self, bounds: WindowBounds) -> Result<()> {
+        let mut st = self.inner.lock().await;
+        st.settings.window_bounds = Some(bounds);
+        st.store.write_json(SETTINGS_FILE, &st.settings)?;
+        Ok(())
     }
 
     pub async fn batch_test_group_delays(
@@ -634,6 +817,16 @@ impl PilotCore {
 
         let mut st = self.inner.lock().await;
         st.pending_pairings.remove(&pending_id);
+        if !bundle.service_probes.is_empty()
+            && (st.settings.service_probes.is_empty()
+                || bundle.service_probes_revision >= st.settings.service_probes_revision)
+        {
+            st.settings.service_probes = bundle.service_probes;
+            st.settings.service_probes_revision = bundle.service_probes_revision;
+            st.service_probes_sync_status =
+                format!("synced_hub_rev_{}", bundle.service_probes_revision);
+            let _ = st.store.write_json(SETTINGS_FILE, &st.settings);
+        }
         let make_active = st.profiles.is_empty();
         let entry = ProfileEntry {
             id: profile_id,
@@ -845,60 +1038,86 @@ impl PilotCore {
             (st.store.clone(), p)
         };
 
-        let (new_yaml, new_rev, new_mode, new_preset, new_reapprove, report_ctx) =
-            match entry_snapshot.kind {
-                ProfileKind::PairedHub => {
-                    let record = entry_snapshot
-                        .paired_hub
-                        .clone()
-                        .ok_or_else(|| anyhow!("missing paired Hub record"))?;
-                    let (bundle, session) = pairing::sync_paired_hub(&store, &record).await?;
-                    (
-                        bundle.yaml,
-                        bundle.revision.revision,
-                        bundle.routing_mode,
-                        bundle.group_naming_preset,
-                        Some(bundle.reapprove_at),
-                        Some((record, session.session_id)),
-                    )
+        let (
+            new_yaml,
+            new_rev,
+            new_mode,
+            new_preset,
+            new_reapprove,
+            synced_probes,
+            synced_probes_rev,
+            report_ctx,
+        ) = match entry_snapshot.kind {
+            ProfileKind::PairedHub => {
+                let record = entry_snapshot
+                    .paired_hub
+                    .clone()
+                    .ok_or_else(|| anyhow!("missing paired Hub record"))?;
+                let (bundle, session) = pairing::sync_paired_hub(&store, &record).await?;
+                (
+                    bundle.yaml,
+                    bundle.revision.revision,
+                    bundle.routing_mode,
+                    bundle.group_naming_preset,
+                    Some(bundle.reapprove_at),
+                    bundle.service_probes,
+                    bundle.service_probes_revision,
+                    Some((record, session.session_id)),
+                )
+            }
+            ProfileKind::ClashSubscriptionUrl => {
+                let url_file = entry_snapshot
+                    .source_url_sealed
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("missing sealed subscription URL"))?;
+                let url_bytes = store
+                    .read_sealed(url_file)?
+                    .ok_or_else(|| anyhow!("could not unseal subscription URL"))?;
+                let url = String::from_utf8(url_bytes)?;
+                let client = pairing::build_http_client(&PairingNetworkOptions::default())?;
+                let resp = client.get(&url).send().await?;
+                if !resp.status().is_success() {
+                    bail!("subscription refresh failed: HTTP {}", resp.status());
                 }
-                ProfileKind::ClashSubscriptionUrl => {
-                    let url_file = entry_snapshot
-                        .source_url_sealed
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("missing sealed subscription URL"))?;
-                    let url_bytes = store
-                        .read_sealed(url_file)?
-                        .ok_or_else(|| anyhow!("could not unseal subscription URL"))?;
-                    let url = String::from_utf8(url_bytes)?;
-                    let client = pairing::build_http_client(&PairingNetworkOptions::default())?;
-                    let resp = client.get(&url).send().await?;
-                    if !resp.status().is_success() {
-                        bail!("subscription refresh failed: HTTP {}", resp.status());
-                    }
-                    let mode = resp
-                        .headers()
-                        .get("x-ftlnav-routing-mode")
-                        .and_then(|v| v.to_str().ok())
-                        .map(ToOwned::to_owned);
-                    let preset = resp
-                        .headers()
-                        .get("x-ftlnav-naming-preset")
-                        .and_then(|v| v.to_str().ok())
-                        .map(ToOwned::to_owned);
-                    let yaml = resp.text().await?;
-                    (yaml, entry_snapshot.revision + 1, mode, preset, None, None)
-                }
-                ProfileKind::LocalYaml | ProfileKind::DirectUri => {
-                    bail!("local YAML and direct URI profiles do not have a remote upstream");
-                }
-            };
+                let mode = resp
+                    .headers()
+                    .get("x-ftlnav-routing-mode")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let preset = resp
+                    .headers()
+                    .get("x-ftlnav-naming-preset")
+                    .and_then(|v| v.to_str().ok())
+                    .map(ToOwned::to_owned);
+                let yaml = resp.text().await?;
+                (
+                    yaml,
+                    entry_snapshot.revision + 1,
+                    mode,
+                    preset,
+                    None,
+                    Vec::new(),
+                    0,
+                    None,
+                )
+            }
+            ProfileKind::LocalYaml | ProfileKind::DirectUri => {
+                bail!("local YAML and direct URI profiles do not have a remote upstream");
+            }
+        };
 
         let summary = profiles::inspect_mihomo_yaml(&new_yaml)?;
         store.write_atomic(&entry_snapshot.yaml_file, new_yaml.as_bytes())?;
 
         let (updated_entry, should_reload) = {
             let mut st = self.inner.lock().await;
+            if !synced_probes.is_empty() && synced_probes_rev >= st.settings.service_probes_revision
+            {
+                st.settings.service_probes = synced_probes;
+                st.settings.service_probes_revision = synced_probes_rev;
+                st.service_probes_sync_status = format!("synced_hub_rev_{synced_probes_rev}");
+                let _ = st.store.write_json(SETTINGS_FILE, &st.settings);
+            }
             let is_running = st.engine.status().state == EngineState::Running;
             let slot_selections = {
                 let p = st

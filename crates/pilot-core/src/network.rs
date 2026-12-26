@@ -8,6 +8,10 @@
 use crate::pairing::now_unix;
 use crate::system_proxy::SystemProxyGuard;
 use anyhow::{Result, bail};
+pub use ftlnav_spec::native_pairing::{
+    ServiceProbeEntry, default_service_probes as spec_default_service_probes,
+    validate_service_probes,
+};
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -49,42 +53,52 @@ pub struct ServiceProbeResult {
     pub id: String,
     pub name: String,
     pub url: String,
+    #[serde(default)]
+    pub icon_key: Option<String>,
+    #[serde(default)]
+    pub pinned: bool,
     pub ok: bool,
     pub latency_ms: Option<u32>,
     pub status_code: Option<u16>,
+    #[serde(default)]
+    pub exit_ip: Option<String>,
+    #[serde(default)]
+    pub exit_country: Option<String>,
     pub error: Option<String>,
     pub checked_at: i64,
 }
 
-/// Default service connectivity probe targets (Google 204, GitHub, and Paired FTL Hub or Cloudflare 204).
-pub fn default_service_probes(paired_hub_origin: Option<&str>) -> Vec<ServiceProbeTarget> {
-    let mut targets = vec![
-        ServiceProbeTarget {
-            id: "google".into(),
-            name: "Google".into(),
-            url: "https://www.gstatic.com/generate_204".into(),
-        },
-        ServiceProbeTarget {
-            id: "github".into(),
-            name: "GitHub".into(),
-            url: "https://github.com/favicon.ico".into(),
-        },
-    ];
+/// Default 13 FlClash-parity service connectivity probes (Google, GitHub, YouTube, ChatGPT,
+/// Claude, Gemini, Netflix, Disney+, Prime Video, Spotify, TikTok, Discord, Bilibili)
+/// plus the paired FTL Hub health endpoint when paired.
+pub fn default_service_probes_catalog(paired_hub_origin: Option<&str>) -> Vec<ServiceProbeEntry> {
+    let mut entries = spec_default_service_probes();
     if let Some(origin) = paired_hub_origin {
         let trimmed = origin.trim_end_matches('/');
-        targets.push(ServiceProbeTarget {
-            id: "ftl-hub".into(),
-            name: "FTL Hub".into(),
-            url: format!("{trimmed}/healthz"),
-        });
-    } else {
-        targets.push(ServiceProbeTarget {
-            id: "cloudflare".into(),
-            name: "Cloudflare".into(),
-            url: "https://cp.cloudflare.com/generate_204".into(),
-        });
+        if !trimmed.is_empty() && !entries.iter().any(|e| e.id == "ftl-hub") {
+            entries.push(ServiceProbeEntry {
+                id: "ftl-hub".into(),
+                name: "FTL Hub".into(),
+                url: format!("{trimmed}/healthz"),
+                icon_key: Some("ftl-hub".into()),
+                pinned: false,
+                enabled: true,
+            });
+        }
     }
-    targets
+    entries
+}
+
+/// Legacy compatibility helper returning minimal targets.
+pub fn default_service_probes(paired_hub_origin: Option<&str>) -> Vec<ServiceProbeTarget> {
+    default_service_probes_catalog(paired_hub_origin)
+        .into_iter()
+        .map(|e| ServiceProbeTarget {
+            id: e.id,
+            name: e.name,
+            url: e.url,
+        })
+        .collect()
 }
 
 /// Pure OS routing-table lookup for the primary local LAN IPv4 address.
@@ -336,24 +350,104 @@ pub async fn probe_exit_ip(proxy_port: Option<u16>, mode: &str) -> ExitIpInfo {
     }
 }
 
-/// Runs concurrent HTTP reachability & latency probes against the configured target services.
-pub async fn probe_services(
+/// Probes a single configured service endpoint through the active proxy (or direct if stopped).
+pub async fn probe_single_service(
     proxy_port: Option<u16>,
-    targets: &[ServiceProbeTarget],
+    target: &ServiceProbeEntry,
+    exit_ip: Option<String>,
+    exit_country: Option<String>,
+) -> ServiceProbeResult {
+    let now = now_unix();
+    let client = match build_probe_client(proxy_port, 5000) {
+        Ok(c) => c,
+        Err(err) => {
+            return ServiceProbeResult {
+                id: target.id.clone(),
+                name: target.name.clone(),
+                url: target.url.clone(),
+                icon_key: target.icon_key.clone(),
+                pinned: target.pinned,
+                ok: false,
+                latency_ms: None,
+                status_code: None,
+                exit_ip,
+                exit_country,
+                error: Some(err),
+                checked_at: now,
+            };
+        }
+    };
+    let started = Instant::now();
+    match client.get(&target.url).send().await {
+        Ok(resp) => {
+            let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
+            let code = resp.status().as_u16();
+            let ok = (200..400).contains(&code);
+            ServiceProbeResult {
+                id: target.id.clone(),
+                name: target.name.clone(),
+                url: target.url.clone(),
+                icon_key: target.icon_key.clone(),
+                pinned: target.pinned,
+                ok,
+                latency_ms: Some(ms.max(1)),
+                status_code: Some(code),
+                exit_ip,
+                exit_country,
+                error: if ok {
+                    None
+                } else {
+                    Some(format!("HTTP {code}"))
+                },
+                checked_at: now,
+            }
+        }
+        Err(e) => ServiceProbeResult {
+            id: target.id.clone(),
+            name: target.name.clone(),
+            url: target.url.clone(),
+            icon_key: target.icon_key.clone(),
+            pinned: target.pinned,
+            ok: false,
+            latency_ms: None,
+            status_code: None,
+            exit_ip,
+            exit_country,
+            error: Some(if e.is_timeout() {
+                "timeout".into()
+            } else {
+                "unreachable".into()
+            }),
+            checked_at: now,
+        },
+    }
+}
+
+/// Runs concurrent HTTP reachability & latency probes against all enabled target services.
+pub async fn probe_services_catalog(
+    proxy_port: Option<u16>,
+    targets: &[ServiceProbeEntry],
+    exit_ip: Option<String>,
+    exit_country: Option<String>,
 ) -> Vec<ServiceProbeResult> {
+    let enabled: Vec<ServiceProbeEntry> = targets.iter().filter(|t| t.enabled).cloned().collect();
     let client = match build_probe_client(proxy_port, 5000) {
         Ok(c) => c,
         Err(err) => {
             let now = now_unix();
-            return targets
-                .iter()
+            return enabled
+                .into_iter()
                 .map(|t| ServiceProbeResult {
-                    id: t.id.clone(),
-                    name: t.name.clone(),
-                    url: t.url.clone(),
+                    id: t.id,
+                    name: t.name,
+                    url: t.url,
+                    icon_key: t.icon_key,
+                    pinned: t.pinned,
                     ok: false,
                     latency_ms: None,
                     status_code: None,
+                    exit_ip: exit_ip.clone(),
+                    exit_country: exit_country.clone(),
                     error: Some(err.clone()),
                     checked_at: now,
                 })
@@ -361,25 +455,30 @@ pub async fn probe_services(
         }
     };
 
-    let mut handles = Vec::with_capacity(targets.len());
-    for target in targets {
+    let mut handles = Vec::with_capacity(enabled.len());
+    for target in enabled {
         let c = client.clone();
-        let t = target.clone();
+        let ip = exit_ip.clone();
+        let cc = exit_country.clone();
         handles.push(tokio::spawn(async move {
             let started = Instant::now();
             let now = now_unix();
-            match c.get(&t.url).send().await {
+            match c.get(&target.url).send().await {
                 Ok(resp) => {
                     let ms = u32::try_from(started.elapsed().as_millis()).unwrap_or(u32::MAX);
                     let code = resp.status().as_u16();
                     let ok = (200..400).contains(&code);
                     ServiceProbeResult {
-                        id: t.id,
-                        name: t.name,
-                        url: t.url,
+                        id: target.id,
+                        name: target.name,
+                        url: target.url,
+                        icon_key: target.icon_key,
+                        pinned: target.pinned,
                         ok,
                         latency_ms: Some(ms.max(1)),
                         status_code: Some(code),
+                        exit_ip: ip,
+                        exit_country: cc,
                         error: if ok {
                             None
                         } else {
@@ -389,12 +488,16 @@ pub async fn probe_services(
                     }
                 }
                 Err(e) => ServiceProbeResult {
-                    id: t.id,
-                    name: t.name,
-                    url: t.url,
+                    id: target.id,
+                    name: target.name,
+                    url: target.url,
+                    icon_key: target.icon_key,
+                    pinned: target.pinned,
                     ok: false,
                     latency_ms: None,
                     status_code: None,
+                    exit_ip: ip,
+                    exit_country: cc,
                     error: Some(if e.is_timeout() {
                         "timeout".into()
                     } else {
@@ -413,6 +516,25 @@ pub async fn probe_services(
         }
     }
     results
+}
+
+/// Legacy wrapper for `ServiceProbeTarget` slices.
+pub async fn probe_services(
+    proxy_port: Option<u16>,
+    targets: &[ServiceProbeTarget],
+) -> Vec<ServiceProbeResult> {
+    let entries: Vec<ServiceProbeEntry> = targets
+        .iter()
+        .map(|t| ServiceProbeEntry {
+            id: t.id.clone(),
+            name: t.name.clone(),
+            url: t.url.clone(),
+            icon_key: None,
+            pinned: false,
+            enabled: true,
+        })
+        .collect();
+    probe_services_catalog(proxy_port, &entries, None, None).await
 }
 
 /// Locates `wintun.dll` required for Windows TUN virtual NIC mode.
@@ -626,11 +748,13 @@ mod tests {
             "expected real process RSS > 100 KiB, got {rss}"
         );
         let probes = default_service_probes(Some("https://hub.example.invalid:18443"));
-        assert_eq!(probes.len(), 3);
+        assert_eq!(probes.len(), 14);
         assert_eq!(probes[0].id, "google");
         assert_eq!(probes[1].id, "github");
-        assert_eq!(probes[2].id, "ftl-hub");
-        assert!(probes[2].url.ends_with("/healthz"));
+        assert_eq!(probes[2].id, "youtube");
+        assert_eq!(probes[12].id, "bilibili");
+        assert_eq!(probes[13].id, "ftl-hub");
+        assert!(probes[13].url.ends_with("/healthz"));
         assert!(relaunch_elevated_for_tun().is_err());
         assert!(set_auto_start_enabled(true).unwrap());
         assert!(!get_auto_start_enabled());

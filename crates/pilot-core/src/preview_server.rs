@@ -92,6 +92,11 @@ struct ExitIpReq {
     mode: Option<String>,
 }
 
+#[derive(Deserialize)]
+struct SaveProbesReq {
+    service_probes: Vec<ftlnav_spec::native_pairing::ServiceProbeEntry>,
+}
+
 pub async fn serve(core: PilotCore, bind: SocketAddr, static_dir: Option<PathBuf>) -> Result<()> {
     // Background telemetry poller every 1s while running (for smooth 1s sparkline resolution).
     let poller = core.clone();
@@ -116,6 +121,9 @@ pub async fn serve(core: PilotCore, bind: SocketAddr, static_dir: Option<PathBuf
         .route("/api/dns-capture", put(put_dns_capture))
         .route("/api/exit-ip/refresh", post(post_refresh_exit_ip))
         .route("/api/probes/refresh", post(post_refresh_probes))
+        .route("/api/probes/catalog", put(put_probes_catalog))
+        .route("/api/probes/reset", post(post_probes_reset))
+        .route("/api/probes/{id}", post(post_probe_single))
         .route("/api/engine/start", post(post_start))
         .route("/api/engine/stop", post(post_stop))
         .route("/api/system-proxy", put(put_sys_proxy))
@@ -236,6 +244,41 @@ async fn post_refresh_exit_ip(
 async fn post_refresh_probes(State(st): State<BridgeState>) -> Response {
     match st.core.refresh_service_probes().await {
         Ok(list) => ok_json(list),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn put_probes_catalog(
+    State(st): State<BridgeState>,
+    Json(body): Json<SaveProbesReq>,
+) -> Response {
+    match st.core.save_service_probes(body.service_probes).await {
+        Ok((service_probes, revision, sync_status)) => ok_json(json!({
+            "service_probes": service_probes,
+            "revision": revision,
+            "sync_status": sync_status,
+        })),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn post_probes_reset(State(st): State<BridgeState>) -> Response {
+    match st.core.reset_service_probes().await {
+        Ok((service_probes, revision, sync_status)) => ok_json(json!({
+            "service_probes": service_probes,
+            "revision": revision,
+            "sync_status": sync_status,
+        })),
+        Err(e) => err_json(StatusCode::BAD_REQUEST, e),
+    }
+}
+
+async fn post_probe_single(
+    State(st): State<BridgeState>,
+    RoutePath(id): RoutePath<String>,
+) -> Response {
+    match st.core.probe_single_service(&id).await {
+        Ok(res) => ok_json(res),
         Err(e) => err_json(StatusCode::BAD_REQUEST, e),
     }
 }
