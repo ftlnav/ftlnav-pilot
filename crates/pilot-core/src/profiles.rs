@@ -190,10 +190,13 @@ pub fn inspect_mihomo_yaml(yaml_text: &str) -> Result<ParsedYamlSummary> {
 /// - Always keeps `external-controller: 127.0.0.1:<ctrl_port>` strictly loopback + CSPRNG `secret`
 /// - Computes which `(group_name, chosen_target)` selections should be re-applied immediately
 ///   after reload so user choices survive Hub hot-push preset renames!
+#[allow(clippy::too_many_arguments)]
 pub fn synthesize_runtime_yaml(
     profile_yaml: &str,
     mixed_port: u16,
     allow_lan: bool,
+    tun_enabled: bool,
+    dns_capture: bool,
     controller_port: u16,
     controller_secret: &str,
     routing_mode: &str,
@@ -227,7 +230,7 @@ pub fn synthesize_runtime_yaml(
     );
     map.insert(
         YamlValue::String("log-level".into()),
-        YamlValue::String("info".into()),
+        YamlValue::String(if dns_capture { "debug" } else { "info" }.into()),
     );
     map.insert(
         YamlValue::String("external-controller".into()),
@@ -237,6 +240,36 @@ pub fn synthesize_runtime_yaml(
         YamlValue::String("secret".into()),
         YamlValue::String(controller_secret.to_string()),
     );
+
+    // Explicit TUN block (only enabled when caller verified elevation + wintun availability).
+    let mut tun_map = Mapping::new();
+    tun_map.insert("enable".into(), YamlValue::Bool(tun_enabled));
+    if tun_enabled {
+        tun_map.insert("stack".into(), "system".into());
+        tun_map.insert("auto-route".into(), YamlValue::Bool(true));
+        tun_map.insert("auto-detect-interface".into(), YamlValue::Bool(true));
+        tun_map.insert(
+            "dns-hijack".into(),
+            YamlValue::Sequence(vec!["any:53".into()]),
+        );
+        // Ensure a valid DNS resolver is configured when TUN hijacks port 53.
+        if !map.contains_key(YamlValue::String("dns".into())) {
+            let mut dns_map = Mapping::new();
+            dns_map.insert("enable".into(), YamlValue::Bool(true));
+            dns_map.insert("enhanced-mode".into(), "fake-ip".into());
+            dns_map.insert("listen".into(), "127.0.0.1:1053".into());
+            dns_map.insert(
+                "nameserver".into(),
+                YamlValue::Sequence(vec!["223.5.5.5".into(), "119.29.29.29".into()]),
+            );
+            dns_map.insert(
+                "fallback".into(),
+                YamlValue::Sequence(vec!["1.1.1.1".into(), "8.8.8.8".into()]),
+            );
+            map.insert(YamlValue::String("dns".into()), YamlValue::Mapping(dns_map));
+        }
+    }
+    map.insert(YamlValue::String("tun".into()), YamlValue::Mapping(tun_map));
 
     // Map new group names by logical slot to preserve user selections across preset changes.
     let mut slot_to_new_group: BTreeMap<&'static str, String> = BTreeMap::new();
@@ -497,12 +530,30 @@ rules:
             star_wars_yaml,
             17890,
             false,
+            false,
+            false,
             19090,
             "secret123",
             "rule",
             &saved,
         )
         .unwrap();
+        assert!(rendered.contains("enable: false"));
+
+        let (tun_rendered, _) = synthesize_runtime_yaml(
+            star_wars_yaml,
+            17890,
+            false,
+            true,
+            true,
+            19090,
+            "secret123",
+            "rule",
+            &saved,
+        )
+        .unwrap();
+        assert!(tun_rendered.contains("auto-route: true"));
+        assert!(tun_rendered.contains("log-level: debug"));
 
         assert!(rendered.contains("mixed-port: 17890"));
         assert!(rendered.contains("external-controller: 127.0.0.1:19090"));

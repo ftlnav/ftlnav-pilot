@@ -46,6 +46,10 @@ pub struct PilotSettings {
     pub tun_enabled: bool,
     #[serde(default)]
     pub dns_capture: bool,
+    #[serde(default)]
+    pub auto_start: bool,
+    #[serde(default)]
+    pub geoip_mmdb_path: Option<String>,
     #[serde(default = "default_exit_ip_mode")]
     pub exit_ip_mode: String, // "proxy" | "direct"
     #[serde(default)]
@@ -67,6 +71,8 @@ impl Default for PilotSettings {
             allow_lan: false,
             tun_enabled: false,
             dns_capture: false,
+            auto_start: false,
+            geoip_mmdb_path: None,
             exit_ip_mode: "proxy".into(),
             service_probe_targets: Vec::new(),
             mihomo_binary_path: None,
@@ -87,6 +93,11 @@ pub struct PilotOverview {
     pub data_dir: String,
     pub lan_ip: Option<String>,
     pub tun_admin_available: bool,
+    pub wintun_present: bool,
+    pub wintun_path: Option<String>,
+    pub geoip_mmdb_loaded: bool,
+    pub geoip_mmdb_path: Option<String>,
+    pub auto_start_enabled: bool,
     pub memory: MemorySplit,
     pub exit_ip: Option<ExitIpInfo>,
     pub service_probes: Vec<ServiceProbeResult>,
@@ -134,6 +145,8 @@ struct CoreState {
     engine: MihomoEngine,
     system_proxy: SystemProxyGuard,
     telemetry: TelemetryCollector,
+    geo_resolver: geoip::GeoIpResolver,
+    dns_stream_task: Option<tokio::task::JoinHandle<()>>,
     lan_ip: Option<String>,
     tun_admin_available: bool,
     last_core_memory_bytes: u64,
@@ -150,7 +163,7 @@ impl PilotCore {
     pub fn open(data_dir: Option<PathBuf>) -> Result<Self> {
         let dir = data_dir.unwrap_or_else(PrivateStore::default_data_dir);
         let store = PrivateStore::open(dir.clone())?;
-        let settings: PilotSettings = store.read_json(SETTINGS_FILE)?.unwrap_or_default();
+        let mut settings: PilotSettings = store.read_json(SETTINGS_FILE)?.unwrap_or_default();
         let mut profiles: Vec<ProfileEntry> = store.read_json(PROFILES_FILE)?.unwrap_or_default();
         // Backfill rule_count on profiles saved prior to 0.1.0-alpha.2
         for p in &mut profiles {
@@ -162,21 +175,36 @@ impl PilotCore {
             }
         }
         let mihomo_bin = settings.mihomo_binary_path.as_deref().map(PathBuf::from);
-        let mut engine = MihomoEngine::new(dir.join("runtime"), mihomo_bin, settings.mixed_port);
+        let runtime_dir = dir.join("runtime");
+        let mut engine = MihomoEngine::new(runtime_dir.clone(), mihomo_bin, settings.mixed_port);
         engine.set_allow_lan_flag(settings.allow_lan);
         let lan_ip = network::detect_lan_ipv4();
         let tun_admin_available = network::is_process_elevated();
+        if settings.tun_enabled && !tun_admin_available {
+            settings.tun_enabled = false;
+        }
+        let geo_resolver = geoip::GeoIpResolver::open(
+            &dir,
+            settings
+                .geoip_mmdb_path
+                .as_deref()
+                .map(PathBuf::from)
+                .as_deref(),
+        );
+        let wintun_found = network::locate_wintun_dll(&runtime_dir);
         let mut telemetry = TelemetryCollector::new();
         telemetry.push_log(
             now_unix(),
             "info",
             "pilot-core",
             format!(
-                "Initialized FTL Nav Pilot v{} (storage={}, lan_ip={}, tun_admin={})",
+                "Initialized FTL Nav Pilot v{} (storage={}, lan_ip={}, tun_admin={}, wintun={}, mmdb={})",
                 env!("CARGO_PKG_VERSION"),
                 PrivateStore::protection_backend(),
                 lan_ip.as_deref().unwrap_or("none"),
-                tun_admin_available
+                tun_admin_available,
+                wintun_found.is_some(),
+                geo_resolver.is_mmdb_loaded()
             ),
         );
 
@@ -189,6 +217,8 @@ impl PilotCore {
                 engine,
                 system_proxy: SystemProxyGuard::new(),
                 telemetry,
+                geo_resolver,
+                dns_stream_task: None,
                 lan_ip,
                 tun_admin_available,
                 last_core_memory_bytes: 0,
@@ -211,6 +241,8 @@ impl PilotCore {
         } else {
             0
         };
+        let runtime_dir = st.store.root().join("runtime");
+        let wintun = network::locate_wintun_dll(&runtime_dir);
         PilotOverview {
             version: env!("CARGO_PKG_VERSION").into(),
             license: "GPL-3.0-only".into(),
@@ -218,6 +250,15 @@ impl PilotCore {
             data_dir: st.store.root().to_string_lossy().into_owned(),
             lan_ip: st.lan_ip.clone().or_else(network::detect_lan_ipv4),
             tun_admin_available: st.tun_admin_available,
+            wintun_present: wintun.is_some(),
+            wintun_path: wintun.map(|p| p.to_string_lossy().into_owned()),
+            geoip_mmdb_loaded: st.geo_resolver.is_mmdb_loaded(),
+            geoip_mmdb_path: st.geo_resolver.mmdb_path_string(),
+            auto_start_enabled: if system_proxy::SystemProxyGuard::is_guard_disabled() {
+                st.settings.auto_start
+            } else {
+                network::get_auto_start_enabled()
+            },
             memory: MemorySplit {
                 app_bytes,
                 core_bytes,
@@ -256,30 +297,77 @@ impl PilotCore {
             matches!(next.routing_mode.as_str(), "rule" | "global" | "direct"),
             "routing_mode must be rule, global, or direct"
         );
-        let mut st = self.inner.lock().await;
-        let mode_changed = st.settings.routing_mode != next.routing_mode;
-        let lan_changed = st.settings.allow_lan != next.allow_lan;
-        st.settings = next.clone();
-        st.engine
-            .set_binary_path(next.mihomo_binary_path.as_deref().map(PathBuf::from));
-        st.engine.set_mixed_port(next.mixed_port);
-        st.engine.set_allow_lan_flag(next.allow_lan);
-        st.store.write_json(SETTINGS_FILE, &st.settings)?;
-        if mode_changed && st.engine.status().state == EngineState::Running {
-            let _ = st.engine.set_mode(&next.routing_mode).await;
+        let (dns_changed, tun_changed) = {
+            let mut st = self.inner.lock().await;
+            let mode_changed = st.settings.routing_mode != next.routing_mode;
+            let lan_changed = st.settings.allow_lan != next.allow_lan;
+            let dns_changed = st.settings.dns_capture != next.dns_capture;
+            let tun_changed = st.settings.tun_enabled != next.tun_enabled;
+            let mmdb_changed = st.settings.geoip_mmdb_path != next.geoip_mmdb_path;
+            let auto_start_changed = st.settings.auto_start != next.auto_start;
+
+            if next.tun_enabled && !st.tun_admin_available {
+                bail!(
+                    "虚拟网卡 TUN 需要管理员权限，请点击「UAC 提权启用」/ TUN requires administrator privileges"
+                );
+            }
+            if auto_start_changed {
+                let _ = network::set_auto_start_enabled(next.auto_start)?;
+            }
+
+            st.settings = next.clone();
+            st.engine
+                .set_binary_path(next.mihomo_binary_path.as_deref().map(PathBuf::from));
+            st.engine.set_mixed_port(next.mixed_port);
+            st.engine.set_allow_lan_flag(next.allow_lan);
+            if mmdb_changed {
+                let root = st.store.root().to_path_buf();
+                st.geo_resolver = geoip::GeoIpResolver::open(
+                    &root,
+                    next.geoip_mmdb_path
+                        .as_deref()
+                        .map(PathBuf::from)
+                        .as_deref(),
+                );
+            }
+            st.store.write_json(SETTINGS_FILE, &st.settings)?;
+
+            if st.engine.status().state == EngineState::Running {
+                if mode_changed {
+                    st.engine.set_mode(&next.routing_mode).await?;
+                }
+                if lan_changed {
+                    st.engine.set_allow_lan(next.allow_lan).await?;
+                }
+                if dns_changed {
+                    st.engine
+                        .set_log_level(if next.dns_capture { "debug" } else { "info" })
+                        .await?;
+                }
+            }
+            st.telemetry.push_log(
+                now_unix(),
+                "info",
+                "settings",
+                format!(
+                    "Updated settings (mode={}, port={}, allow_lan={}, tun={}, dns_capture={}, skin={})",
+                    next.routing_mode,
+                    next.mixed_port,
+                    next.allow_lan,
+                    next.tun_enabled,
+                    next.dns_capture,
+                    next.skin
+                ),
+            );
+            (dns_changed, tun_changed)
+        };
+
+        if tun_changed {
+            let _ = self.reload_active_profile().await;
         }
-        if lan_changed && st.engine.status().state == EngineState::Running {
-            let _ = st.engine.set_allow_lan(next.allow_lan).await;
+        if dns_changed {
+            self.sync_dns_log_stream().await;
         }
-        st.telemetry.push_log(
-            now_unix(),
-            "info",
-            "settings",
-            format!(
-                "Updated settings (mode={}, port={}, allow_lan={}, skin={})",
-                next.routing_mode, next.mixed_port, next.allow_lan, next.skin
-            ),
-        );
         Ok(next)
     }
 
@@ -295,12 +383,28 @@ impl PilotCore {
         self.update_settings(settings).await
     }
 
+    pub async fn set_auto_start(&self, enabled: bool) -> Result<PilotSettings> {
+        let mut settings = self.inner.lock().await.settings.clone();
+        settings.auto_start = enabled;
+        self.update_settings(settings).await
+    }
+
     pub async fn set_tun(&self, enabled: bool) -> Result<PilotSettings> {
-        let elevated = self.inner.lock().await.tun_admin_available;
-        if enabled && !elevated {
-            bail!(
-                "虚拟网卡 TUN 需要管理员权限（将在 009-E 中提供提权助手）/ TUN requires administrator privileges (009-E)"
-            );
+        {
+            let st = self.inner.lock().await;
+            if enabled && !st.tun_admin_available {
+                bail!(
+                    "虚拟网卡 TUN 需要管理员权限，请点击「UAC 提权启用」/ TUN requires administrator elevation"
+                );
+            }
+            if enabled && cfg!(windows) {
+                let runtime_dir = st.store.root().join("runtime");
+                if network::ensure_wintun_in_runtime(&runtime_dir).is_none() {
+                    bail!(
+                        "未找到 wintun.dll，请将 wintun.dll 放置在程序 sidecars/ 目录 / wintun.dll not found"
+                    );
+                }
+            }
         }
         let mut settings = self.inner.lock().await.settings.clone();
         settings.tun_enabled = enabled;
@@ -311,6 +415,60 @@ impl PilotCore {
         let mut settings = self.inner.lock().await.settings.clone();
         settings.dns_capture = enabled;
         self.update_settings(settings).await
+    }
+
+    /// Starts or cancels the lightweight on-demand Mihomo `/logs?level=debug` DNS stream task.
+    /// Zero idle overhead when `dns_capture == false` or engine is stopped.
+    pub async fn sync_dns_log_stream(&self) {
+        let auth = {
+            let mut st = self.inner.lock().await;
+            if let Some(handle) = st.dns_stream_task.take() {
+                handle.abort();
+            }
+            if st.settings.dns_capture {
+                st.engine.controller_auth_info()
+            } else {
+                None
+            }
+        };
+
+        let Some((port, secret)) = auth else {
+            return;
+        };
+
+        let inner = self.inner.clone();
+        let handle = tokio::spawn(async move {
+            let Ok(client) = reqwest::Client::builder().no_proxy().build() else {
+                return;
+            };
+            let url = format!("http://127.0.0.1:{port}/logs?level=debug");
+            let Ok(mut resp) = client.get(&url).bearer_auth(&secret).send().await else {
+                return;
+            };
+            if !resp.status().is_success() {
+                return;
+            }
+            let mut buf: Vec<u8> = Vec::with_capacity(2048);
+            while let Ok(Some(chunk)) = resp.chunk().await {
+                buf.extend_from_slice(&chunk);
+                while let Some(pos) = buf.iter().position(|&b| b == b'\n') {
+                    let line_bytes: Vec<u8> = buf.drain(..=pos).collect();
+                    if let Ok(line) = std::str::from_utf8(&line_bytes)
+                        && let Ok(v) = serde_json::from_str::<serde_json::Value>(line.trim())
+                        && let Some(payload) = v.get("payload").and_then(serde_json::Value::as_str)
+                    {
+                        let mut st = inner.lock().await;
+                        st.telemetry.ingest_mihomo_log_line(now_unix(), payload);
+                    }
+                }
+                if buf.len() > 32_768 {
+                    buf.clear();
+                }
+            }
+        });
+
+        let mut st = self.inner.lock().await;
+        st.dns_stream_task = Some(handle);
     }
 
     pub async fn refresh_exit_ip(&self, mode_override: Option<String>) -> Result<ExitIpInfo> {
@@ -334,6 +492,15 @@ impl PilotCore {
 
         let info = network::probe_exit_ip(proxy_port, &mode).await;
         let mut st = self.inner.lock().await;
+        if info.mode == "direct"
+            && let Some(origin) = st.geo_resolver.origin_from_direct_exit(
+                info.ip.as_deref(),
+                info.country_code.as_deref(),
+                info.city.as_deref(),
+            )
+        {
+            st.telemetry.set_client_origin(origin);
+        }
         st.exit_ip = Some(info.clone());
         Ok(info)
     }
@@ -848,10 +1015,17 @@ impl PilotCore {
                 .context("read active profile YAML")?;
             let ctrl_port = engine::pick_free_loopback_port()?;
             let ctrl_secret = engine::generate_controller_secret()?;
+            let runtime_dir = st.store.root().join("runtime");
+            let use_tun = st.settings.tun_enabled && st.tun_admin_available;
+            if use_tun && cfg!(windows) {
+                let _ = network::ensure_wintun_in_runtime(&runtime_dir);
+            }
             let (rendered, preserved) = profiles::synthesize_runtime_yaml(
                 &raw_yaml,
                 st.settings.mixed_port,
                 st.settings.allow_lan,
+                use_tun,
+                st.settings.dns_capture,
                 ctrl_port,
                 &ctrl_secret,
                 &st.settings.routing_mode,
@@ -867,32 +1041,39 @@ impl PilotCore {
             )
         };
 
-        let mut st = self.inner.lock().await;
-        let status = st
-            .engine
-            .start_with_yaml(&runtime_yaml, ctrl_port, ctrl_secret)
-            .await?;
-        for (group, target) in preserved {
-            let _ = st.engine.select_proxy(&group, &target).await;
-        }
-        if auto_sys_proxy {
-            let _ = st.system_proxy.enable(mixed_port);
-        }
-        st.telemetry.push_log(
-            now_unix(),
-            "info",
-            "engine",
-            format!(
-                "Mihomo sidecar running on 127.0.0.1:{} (controller={})",
-                status.mixed_port,
-                status.controller_addr.as_deref().unwrap_or("none")
-            ),
-        );
+        let status = {
+            let mut st = self.inner.lock().await;
+            let status = st
+                .engine
+                .start_with_yaml(&runtime_yaml, ctrl_port, ctrl_secret)
+                .await?;
+            for (group, target) in preserved {
+                let _ = st.engine.select_proxy(&group, &target).await;
+            }
+            if auto_sys_proxy {
+                let _ = st.system_proxy.enable(mixed_port);
+            }
+            st.telemetry.push_log(
+                now_unix(),
+                "info",
+                "engine",
+                format!(
+                    "Mihomo sidecar running on 127.0.0.1:{} (controller={})",
+                    status.mixed_port,
+                    status.controller_addr.as_deref().unwrap_or("none")
+                ),
+            );
+            status
+        };
+        self.sync_dns_log_stream().await;
         Ok(status)
     }
 
     pub async fn stop_engine(&self) -> Result<EngineStatus> {
         let mut st = self.inner.lock().await;
+        if let Some(handle) = st.dns_stream_task.take() {
+            handle.abort();
+        }
         st.engine.stop().await?;
         let _ = st.system_proxy.disable_and_restore();
         st.telemetry
@@ -935,10 +1116,17 @@ impl PilotCore {
                 })
                 .unwrap_or_else(|| engine::generate_controller_secret().unwrap_or_default())
         };
+        let use_tun = st.settings.tun_enabled && st.tun_admin_available;
+        if use_tun && cfg!(windows) {
+            let runtime_dir = st.store.root().join("runtime");
+            let _ = network::ensure_wintun_in_runtime(&runtime_dir);
+        }
         let (rendered, preserved) = profiles::synthesize_runtime_yaml(
             &raw_yaml,
             st.settings.mixed_port,
             st.settings.allow_lan,
+            use_tun,
+            st.settings.dns_capture,
             ctrl_port,
             &secret,
             &st.settings.routing_mode,
@@ -1075,7 +1263,13 @@ impl PilotCore {
         let eng_status = st.engine.status();
         if eng_status.state == EngineState::Running {
             if let Ok(conns) = st.engine.fetch_connections().await {
-                st.telemetry.ingest_mihomo_snapshot(now_unix(), conns);
+                let dns_cap = st.settings.dns_capture;
+                let CoreState {
+                    telemetry,
+                    geo_resolver,
+                    ..
+                } = &mut *st;
+                telemetry.ingest_mihomo_snapshot(now_unix(), conns, geo_resolver, dns_cap);
             }
             if let Some(os_mem) = eng_status.pid.and_then(network::read_process_memory_bytes) {
                 st.last_core_memory_bytes = os_mem;
@@ -1107,6 +1301,12 @@ impl PilotCore {
     /// Injects an external MihomoConnectionsResponse (used for deterministic testing & preview).
     pub async fn ingest_snapshot_for_test(&self, snap: engine::MihomoConnectionsResponse) {
         let mut st = self.inner.lock().await;
-        st.telemetry.ingest_mihomo_snapshot(now_unix(), snap);
+        let dns_cap = st.settings.dns_capture;
+        let CoreState {
+            telemetry,
+            geo_resolver,
+            ..
+        } = &mut *st;
+        telemetry.ingest_mihomo_snapshot(now_unix(), snap, geo_resolver, dns_cap);
     }
 }

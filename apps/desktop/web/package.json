@@ -1,6 +1,6 @@
 {
   "name": "ftlnav-pilot-desktop-web",
-  "version": "0.1.0-alpha.2",
+  "version": "0.1.0-alpha.3",
   "private": true,
   "type": "module",
   "packageManager": "pnpm@11.25.0",

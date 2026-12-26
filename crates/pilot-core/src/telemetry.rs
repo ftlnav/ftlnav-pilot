@@ -188,10 +188,16 @@ impl TelemetryCollector {
         });
     }
 
+    /// Updates client origin dynamically (e.g. from real probed direct exit IP + MMDB).
+    pub fn set_client_origin(&mut self, origin: GeoPoint) {
+        self.client_origin = origin;
+    }
+
     /// Extracts real DNS query records from Mihomo `/logs?level=debug` messages when DNS capture is enabled.
     pub fn ingest_mihomo_log_line(&mut self, ts: i64, payload: &str) {
-        // Mihomo emits lines like: `[DNS] example.com --> [1.2.3.4] A` or `resolve domain ...`
-        if let Some(rest) = payload.strip_prefix("[DNS] ") {
+        let trimmed = payload.trim();
+        if let Some(rest) = trimmed.strip_prefix("[DNS]") {
+            let rest = rest.trim();
             let mut parts = rest.split("-->");
             let domain = parts.next().unwrap_or("").trim();
             let right = parts.next().unwrap_or("").trim();
@@ -203,7 +209,18 @@ impl TelemetryCollector {
                 } else {
                     "A"
                 };
-                self.push_dns_query(ts, domain, qtype, right, "mihomo");
+                self.push_dns_query(ts, domain, qtype, right, "mihomo-dns");
+            }
+            return;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        if (lower.contains("[dns]") || lower.contains("dns:")) && trimmed.contains("->") {
+            let mut parts = trimmed.split("->");
+            let left = parts.next().unwrap_or("");
+            let right = parts.next().unwrap_or("").trim();
+            let domain = left.split_whitespace().last().unwrap_or("").trim();
+            if !domain.is_empty() && domain.contains('.') {
+                self.push_dns_query(ts, domain, "A", right, "mihomo-dns");
             }
         }
     }
@@ -242,7 +259,13 @@ impl TelemetryCollector {
         }
     }
 
-    pub fn ingest_mihomo_snapshot(&mut self, now_ts: i64, snap: MihomoConnectionsResponse) {
+    pub fn ingest_mihomo_snapshot(
+        &mut self,
+        now_ts: i64,
+        snap: MihomoConnectionsResponse,
+        geo_resolver: &geoip::GeoIpResolver,
+        record_conn_dns: bool,
+    ) {
         let dt = if self.last_sample_ts > 0 && now_ts > self.last_sample_ts {
             (now_ts - self.last_sample_ts) as u64
         } else {
@@ -266,7 +289,8 @@ impl TelemetryCollector {
         for c in snap.connections {
             active_id_set.insert(c.id.clone());
             let (disp, exit_node) = Self::classify_connection(&c);
-            if !self.seen_ids.contains_key(&c.id) {
+            let is_new = !self.seen_ids.contains_key(&c.id);
+            if is_new {
                 self.seen_ids.insert(c.id.clone(), disp);
                 match disp {
                     Disposition::Proxy => self.totals.proxy_connections += 1,
@@ -285,6 +309,14 @@ impl TelemetryCollector {
             } else {
                 c.metadata.destination_ip.clone()
             };
+            if is_new && record_conn_dns && !c.metadata.host.is_empty() {
+                let answer = if !c.metadata.destination_ip.is_empty() {
+                    c.metadata.destination_ip.clone()
+                } else {
+                    exit_node.clone()
+                };
+                self.push_dns_query(now_ts, c.metadata.host.clone(), "A", answer, "mihomo-conn");
+            }
             let proc_name = c
                 .metadata
                 .process_path
@@ -292,7 +324,7 @@ impl TelemetryCollector {
                 .next()
                 .unwrap_or("")
                 .to_string();
-            let geo = geoip::lookup_host_or_ip(
+            let geo = geo_resolver.lookup_host_or_ip(
                 if disp == Disposition::Proxy {
                     &exit_node
                 } else {
@@ -462,6 +494,7 @@ mod tests {
     #[test]
     fn tracks_proxy_direct_and_reject_dispositions_honestly() {
         let mut tc = TelemetryCollector::new();
+        let resolver = geoip::GeoIpResolver::default();
         tc.ingest_mihomo_snapshot(
             1000,
             MihomoConnectionsResponse {
@@ -518,10 +551,13 @@ mod tests {
                     },
                 ],
             },
+            &resolver,
+            true,
         );
 
         let snap = tc.snapshot();
         assert_eq!(snap.active_connections, 3);
+        assert_eq!(snap.dns_queries_total, 3);
         assert_eq!(snap.totals.proxy_connections, 1);
         assert_eq!(snap.totals.direct_connections, 1);
         assert_eq!(snap.totals.reject_connections, 1);

@@ -63,6 +63,8 @@ export interface PilotSettings {
   allow_lan: boolean
   tun_enabled: boolean
   dns_capture: boolean
+  auto_start: boolean
+  geoip_mmdb_path: string | null
   exit_ip_mode: 'proxy' | 'direct'
   service_probe_targets: ServiceProbeTarget[]
   mihomo_binary_path: string | null
@@ -214,6 +216,11 @@ export interface PilotOverview {
   data_dir: string
   lan_ip: string | null
   tun_admin_available: boolean
+  wintun_present: boolean
+  wintun_path: string | null
+  geoip_mmdb_loaded: boolean
+  geoip_mmdb_path: string | null
+  auto_start_enabled: boolean
   memory: MemorySplit
   exit_ip: ExitIpInfo | null
   service_probes: ServiceProbeResult[]
@@ -310,6 +317,14 @@ export const pilotApi = {
       body: JSON.stringify({ enabled }),
     })
   },
+  async setAutoStart(enabled: boolean): Promise<PilotSettings> {
+    const invoke = getTauriInvoke()
+    if (invoke) return invoke<PilotSettings>('pilot_set_auto_start', { enabled })
+    return httpJson<PilotSettings>('/api/auto-start', {
+      method: 'PUT',
+      body: JSON.stringify({ enabled }),
+    })
+  },
   async setTun(enabled: boolean): Promise<PilotSettings> {
     const invoke = getTauriInvoke()
     if (invoke) return invoke<PilotSettings>('pilot_set_tun', { enabled })
@@ -317,6 +332,14 @@ export const pilotApi = {
       method: 'PUT',
       body: JSON.stringify({ enabled }),
     })
+  },
+  async relaunchElevated(): Promise<void> {
+    const invoke = getTauriInvoke()
+    if (invoke) {
+      await invoke('pilot_relaunch_elevated')
+      return
+    }
+    await httpJson('/api/tun/elevate', { method: 'POST', body: '{}' })
   },
   async setDnsCapture(enabled: boolean): Promise<PilotSettings> {
     const invoke = getTauriInvoke()
