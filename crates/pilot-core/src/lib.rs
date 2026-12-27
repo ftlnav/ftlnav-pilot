@@ -185,6 +185,7 @@ struct CoreState {
     exit_ip: Option<ExitIpInfo>,
     service_probes: Vec<ServiceProbeResult>,
     service_probes_sync_status: String,
+    mobile_tun_fd: Option<(i32, u32)>,
 }
 
 #[derive(Clone)]
@@ -258,6 +259,7 @@ impl PilotCore {
                 exit_ip: None,
                 service_probes: Vec::new(),
                 service_probes_sync_status: "local_default".into(),
+                mobile_tun_fd: None,
             })),
         })
     }
@@ -1219,8 +1221,32 @@ impl PilotCore {
 
     // ---- Engine Lifecycle & Proxy Selection ----
 
+    pub async fn set_runtime_mihomo_binary(&self, path: PathBuf) {
+        let mut st = self.inner.lock().await;
+        st.engine.set_binary_path(Some(path.clone()));
+        if st.settings.mihomo_binary_path.is_none() {
+            st.settings.mihomo_binary_path = Some(path.to_string_lossy().into_owned());
+        }
+    }
+
+    pub async fn attach_mobile_tun_fd(&self, fd: i32, mtu: u32) -> Result<()> {
+        ensure!(fd >= 0, "invalid mobile tun fd: {fd}");
+        let mut st = self.inner.lock().await;
+        st.mobile_tun_fd = Some((fd, mtu));
+        Ok(())
+    }
+
+    pub async fn detach_mobile_tun_fd(&self) {
+        let mut st = self.inner.lock().await;
+        st.mobile_tun_fd = None;
+    }
+
+    pub async fn mobile_tun_status(&self) -> Option<(i32, u32)> {
+        self.inner.lock().await.mobile_tun_fd
+    }
+
     pub async fn start_engine(&self) -> Result<EngineStatus> {
-        let (runtime_yaml, preserved, ctrl_port, ctrl_secret, auto_sys_proxy, mixed_port) = {
+        let (runtime_yaml, preserved, ctrl_port, ctrl_secret, auto_sys_proxy, mixed_port, mobile_fd) = {
             let st = self.inner.lock().await;
             let active = st
                 .profiles
@@ -1235,11 +1261,11 @@ impl PilotCore {
             let ctrl_port = engine::pick_free_loopback_port()?;
             let ctrl_secret = engine::generate_controller_secret()?;
             let runtime_dir = st.store.root().join("runtime");
-            let use_tun = st.settings.tun_enabled && st.tun_admin_available;
+            let use_tun = st.settings.tun_enabled && st.tun_admin_available && st.mobile_tun_fd.is_none();
             if use_tun && cfg!(windows) {
                 let _ = network::ensure_wintun_in_runtime(&runtime_dir);
             }
-            let (rendered, preserved) = profiles::synthesize_runtime_yaml(
+            let (mut rendered, preserved) = profiles::synthesize_runtime_yaml(
                 &raw_yaml,
                 st.settings.mixed_port,
                 st.settings.allow_lan,
@@ -1250,6 +1276,29 @@ impl PilotCore {
                 &st.settings.routing_mode,
                 &active.logical_slot_selections,
             )?;
+            let mobile_fd = if let Some((fd, mtu)) = st.mobile_tun_fd {
+                // Inject Android VpnService TUN file-descriptor block for Mihomo Meta gVisor stack.
+                if let Ok(mut doc) = serde_yaml::from_str::<serde_yaml::Mapping>(&rendered) {
+                    let mut tun = serde_yaml::Mapping::new();
+                    tun.insert("enable".into(), serde_yaml::Value::Bool(true));
+                    tun.insert("stack".into(), serde_yaml::Value::String("gvisor".into()));
+                    tun.insert("auto-route".into(), serde_yaml::Value::Bool(false));
+                    tun.insert("auto-detect-interface".into(), serde_yaml::Value::Bool(false));
+                    tun.insert("mtu".into(), serde_yaml::Value::Number(mtu.into()));
+                    tun.insert("file-descriptor".into(), serde_yaml::Value::Number(fd.into()));
+                    tun.insert(
+                        "dns-hijack".into(),
+                        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("any:53".into())]),
+                    );
+                    doc.insert("tun".into(), serde_yaml::Value::Mapping(tun));
+                    if let Ok(updated) = serde_yaml::to_string(&doc) {
+                        rendered = updated;
+                    }
+                }
+                Some(fd)
+            } else {
+                None
+            };
             (
                 rendered,
                 preserved,
@@ -1257,6 +1306,7 @@ impl PilotCore {
                 ctrl_secret,
                 st.settings.system_proxy_auto,
                 st.settings.mixed_port,
+                mobile_fd,
             )
         };
 
@@ -1264,7 +1314,7 @@ impl PilotCore {
             let mut st = self.inner.lock().await;
             let status = st
                 .engine
-                .start_with_yaml(&runtime_yaml, ctrl_port, ctrl_secret)
+                .start_with_yaml_and_tun_fd(&runtime_yaml, ctrl_port, ctrl_secret, mobile_fd)
                 .await?;
             for (group, target) in preserved {
                 let _ = st.engine.select_proxy(&group, &target).await;

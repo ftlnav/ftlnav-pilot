@@ -175,8 +175,10 @@ pub fn locate_mihomo_binary(explicit: Option<&Path>) -> Option<PathBuf> {
     }
     let names: &[&str] = if cfg!(windows) {
         &["mihomo.exe", "mihomo-windows-amd64.exe"]
+    } else if cfg!(target_os = "android") {
+        &["libmihomo.so", "mihomo"]
     } else {
-        &["mihomo", "mihomo-linux-amd64"]
+        &["mihomo", "mihomo-linux-amd64", "libmihomo.so"]
     };
     if let Ok(exe) = std::env::current_exe()
         && let Some(dir) = exe.parent()
@@ -356,6 +358,17 @@ impl MihomoEngine {
         controller_port: u16,
         controller_secret: String,
     ) -> Result<EngineStatus> {
+        self.start_with_yaml_and_tun_fd(runtime_yaml, controller_port, controller_secret, None)
+            .await
+    }
+
+    pub async fn start_with_yaml_and_tun_fd(
+        &mut self,
+        runtime_yaml: &str,
+        controller_port: u16,
+        controller_secret: String,
+        inherit_tun_fd: Option<i32>,
+    ) -> Result<EngineStatus> {
         self.stop().await?;
         let Some(bin) = locate_mihomo_binary(self.binary_path.as_deref()) else {
             let msg = "Mihomo sidecar binary not found; configure binary path in Settings or set FTLNAV_PILOT_MIHOMO_BIN".to_string();
@@ -385,8 +398,31 @@ impl MihomoEngine {
             .kill_on_drop(true);
         #[cfg(windows)]
         {
+            let _ = inherit_tun_fd;
             const CREATE_NO_WINDOW: u32 = 0x0800_0000;
             cmd.creation_flags(CREATE_NO_WINDOW);
+        }
+        #[cfg(unix)]
+        {
+            if let Some(fd) = inherit_tun_fd
+                && fd >= 0
+            {
+                unsafe extern "C" {
+                    fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+                }
+                const F_SETFD: i32 = 2;
+                // Clear FD_CLOEXEC in the forked child before execve so Android libmihomo.so
+                // directly inherits the VpnService TUN file descriptor.
+                unsafe {
+                    cmd.pre_exec(move || {
+                        let rc = fcntl(fd, F_SETFD, 0);
+                        if rc < 0 {
+                            return Err(std::io::Error::last_os_error());
+                        }
+                        Ok(())
+                    });
+                }
+            }
         }
         let child = cmd
             .spawn()

@@ -1,0 +1,423 @@
+#include "flutter_window.h"
+
+#include <dwmapi.h>
+#include <flutter/standard_method_codec.h>
+#include <windowsx.h>
+
+#include <optional>
+#include <string>
+
+#include "flutter/generated_plugin_registrant.h"
+#include "resource.h"
+
+namespace {
+constexpr UINT kTrayMenuShow = 2001;
+constexpr UINT kTrayMenuToggleCore = 2002;
+constexpr UINT kTrayMenuModeRule = 2003;
+constexpr UINT kTrayMenuModeGlobal = 2004;
+constexpr UINT kTrayMenuModeDirect = 2005;
+constexpr UINT kTrayMenuHide = 2006;
+constexpr UINT kTrayMenuQuit = 2007;
+
+#ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
+#define DWMWA_USE_IMMERSIVE_DARK_MODE 20
+#endif
+#ifndef DWMWA_WINDOW_CORNER_PREFERENCE
+#define DWMWA_WINDOW_CORNER_PREFERENCE 33
+#endif
+}  // namespace
+
+FlutterWindow::FlutterWindow(const flutter::DartProject& project)
+    : project_(project) {}
+
+FlutterWindow::~FlutterWindow() {
+  RemoveTrayIcon();
+}
+
+void FlutterWindow::InitTrayIcon() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || tray_installed_) return;
+  ZeroMemory(&tray_data_, sizeof(tray_data_));
+  tray_data_.cbSize = sizeof(NOTIFYICONDATAW);
+  tray_data_.hWnd = hwnd;
+  tray_data_.uID = 1;
+  tray_data_.uFlags = NIF_ICON | NIF_MESSAGE | NIF_TIP;
+  tray_data_.uCallbackMessage = kWmPilotTray;
+  tray_data_.hIcon =
+      LoadIcon(GetModuleHandle(nullptr), MAKEINTRESOURCE(IDI_APP_ICON));
+  wcsncpy_s(tray_data_.szTip, L"FTL Nav Pilot", _TRUNCATE);
+  tray_installed_ = Shell_NotifyIconW(NIM_ADD, &tray_data_) == TRUE;
+}
+
+void FlutterWindow::RemoveTrayIcon() {
+  if (tray_installed_) {
+    Shell_NotifyIconW(NIM_DELETE, &tray_data_);
+    tray_installed_ = false;
+  }
+}
+
+void FlutterWindow::RestoreAndFocus() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  ShowWindow(hwnd, IsIconic(hwnd) ? SW_RESTORE : SW_SHOW);
+  SetForegroundWindow(hwnd);
+}
+
+void FlutterWindow::BeginGracefulShutdown() {
+  HWND hwnd = GetHandle();
+  if (!hwnd || shutdown_pending_ || shutdown_ack_) return;
+  force_quit_ = true;
+  shutdown_pending_ = true;
+  if (win_channel_) {
+    NotifyTrayCommand("prepare_shutdown");
+    // Bounded 2.5s failsafe if Flutter isolate cannot acknowledge in time.
+    SetTimer(hwnd, kShutdownTimerId, 2500, nullptr);
+  } else {
+    CompleteGracefulShutdown();
+  }
+}
+
+void FlutterWindow::CompleteGracefulShutdown() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  KillTimer(hwnd, kShutdownTimerId);
+  shutdown_pending_ = false;
+  shutdown_ack_ = true;
+  RemoveTrayIcon();
+  DestroyWindow(hwnd);
+}
+
+void FlutterWindow::NotifyTrayCommand(const std::string& command) {
+  if (!win_channel_) return;
+  win_channel_->InvokeMethod(
+      "onTrayCommand",
+      std::make_unique<flutter::EncodableValue>(command));
+}
+
+void FlutterWindow::NotifyWindowStateChanged() {
+  if (!win_channel_) return;
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  flutter::EncodableMap state;
+  state[flutter::EncodableValue("maximized")] =
+      flutter::EncodableValue(IsZoomed(hwnd) == TRUE);
+  win_channel_->InvokeMethod(
+      "onWindowState",
+      std::make_unique<flutter::EncodableValue>(state));
+}
+
+void FlutterWindow::NotifyWindowBoundsChanged() {
+  if (!win_channel_ || shutdown_pending_ || shutdown_ack_) return;
+  HWND hwnd = GetHandle();
+  if (!hwnd || IsIconic(hwnd)) return;
+  RECT rc;
+  if (!GetWindowRect(hwnd, &rc)) return;
+  int w = rc.right - rc.left;
+  int h = rc.bottom - rc.top;
+  if (w < 800 || h < 540) return;
+  flutter::EncodableMap bounds;
+  bounds[flutter::EncodableValue("x")] = flutter::EncodableValue(static_cast<int>(rc.left));
+  bounds[flutter::EncodableValue("y")] = flutter::EncodableValue(static_cast<int>(rc.top));
+  bounds[flutter::EncodableValue("width")] = flutter::EncodableValue(w);
+  bounds[flutter::EncodableValue("height")] = flutter::EncodableValue(h);
+  bounds[flutter::EncodableValue("maximized")] = flutter::EncodableValue(IsZoomed(hwnd) == TRUE);
+  win_channel_->InvokeMethod(
+      "onWindowBounds",
+      std::make_unique<flutter::EncodableValue>(bounds));
+}
+
+void FlutterWindow::ShowTrayContextMenu() {
+  HWND hwnd = GetHandle();
+  if (!hwnd) return;
+  HMENU menu = CreatePopupMenu();
+  if (!menu) return;
+  AppendMenuW(menu, MF_STRING, kTrayMenuShow, L"Show FTL Nav Pilot");
+  AppendMenuW(menu, MF_STRING, kTrayMenuToggleCore, L"Start / Stop Proxy Core");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kTrayMenuModeRule, L"Mode: Rule");
+  AppendMenuW(menu, MF_STRING, kTrayMenuModeGlobal, L"Mode: Global");
+  AppendMenuW(menu, MF_STRING, kTrayMenuModeDirect, L"Mode: Direct");
+  AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+  AppendMenuW(menu, MF_STRING, kTrayMenuHide, L"Hide Window");
+  AppendMenuW(menu, MF_STRING, kTrayMenuQuit, L"Quit & Disconnect");
+
+  POINT pt;
+  GetCursorPos(&pt);
+  SetForegroundWindow(hwnd);
+  UINT cmd = TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON | TPM_NONOTIFY,
+                            pt.x, pt.y, 0, hwnd, nullptr);
+  PostMessage(hwnd, WM_NULL, 0, 0);
+  DestroyMenu(menu);
+
+  switch (cmd) {
+    case kTrayMenuShow:
+      RestoreAndFocus();
+      break;
+    case kTrayMenuToggleCore:
+      NotifyTrayCommand("toggle_core");
+      break;
+    case kTrayMenuModeRule:
+      NotifyTrayCommand("mode_rule");
+      break;
+    case kTrayMenuModeGlobal:
+      NotifyTrayCommand("mode_global");
+      break;
+    case kTrayMenuModeDirect:
+      NotifyTrayCommand("mode_direct");
+      break;
+    case kTrayMenuHide:
+      ShowWindow(hwnd, SW_HIDE);
+      break;
+    case kTrayMenuQuit:
+      BeginGracefulShutdown();
+      break;
+    default:
+      break;
+  }
+}
+
+bool FlutterWindow::OnCreate() {
+  if (!Win32Window::OnCreate()) {
+    return false;
+  }
+
+  HWND hwnd = GetHandle();
+  MARGINS shadow = {0, 0, 0, 1};
+  DwmExtendFrameIntoClientArea(hwnd, &shadow);
+  BOOL dark = TRUE;
+  DwmSetWindowAttribute(hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &dark, sizeof(dark));
+  DWORD corner_pref = 2;  // DWMWCP_ROUND
+  DwmSetWindowAttribute(hwnd, DWMWA_WINDOW_CORNER_PREFERENCE, &corner_pref,
+                        sizeof(corner_pref));
+  SetWindowPos(hwnd, nullptr, 0, 0, 0, 0,
+               SWP_FRAMECHANGED | SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER);
+
+  RECT frame = GetClientArea();
+  flutter_controller_ = std::make_unique<flutter::FlutterViewController>(
+      frame.right - frame.left, frame.bottom - frame.top, project_);
+  if (!flutter_controller_->engine() || !flutter_controller_->view()) {
+    return false;
+  }
+  RegisterPlugins(flutter_controller_->engine());
+
+  win_channel_ =
+      std::make_unique<flutter::MethodChannel<flutter::EncodableValue>>(
+          flutter_controller_->engine()->messenger(), "ftlnav.pilot/window",
+          &flutter::StandardMethodCodec::GetInstance());
+
+  win_channel_->SetMethodCallHandler(
+      [this](const flutter::MethodCall<flutter::EncodableValue>& call,
+             std::unique_ptr<flutter::MethodResult<flutter::EncodableValue>>
+                 result) {
+        HWND self_hwnd = GetHandle();
+        const auto& name = call.method_name();
+        const auto* args =
+            std::get_if<flutter::EncodableMap>(call.arguments());
+
+        auto get_bool = [&](const char* key, bool fallback) -> bool {
+          if (!args) return fallback;
+          auto it = args->find(flutter::EncodableValue(key));
+          if (it != args->end()) {
+            if (const auto* b = std::get_if<bool>(&it->second)) return *b;
+          }
+          return fallback;
+        };
+
+        auto get_int = [&](const char* key, int fallback) -> int {
+          if (!args) return fallback;
+          auto it = args->find(flutter::EncodableValue(key));
+          if (it != args->end()) {
+            if (const auto* v = std::get_if<int32_t>(&it->second)) return *v;
+            if (const auto* v64 = std::get_if<int64_t>(&it->second)) return static_cast<int>(*v64);
+          }
+          return fallback;
+        };
+
+        if (name == "setAlwaysOnTop") {
+          bool enabled = get_bool("enabled", false);
+          SetWindowPos(self_hwnd, enabled ? HWND_TOPMOST : HWND_NOTOPMOST, 0, 0,
+                       0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE);
+          result->Success(flutter::EncodableValue(enabled));
+        } else if (name == "setCloseToTray") {
+          close_to_tray_ = get_bool("enabled", true);
+          result->Success(flutter::EncodableValue(close_to_tray_));
+        } else if (name == "setWindowBounds") {
+          int x = get_int("x", 80);
+          int y = get_int("y", 50);
+          int w = get_int("width", 1340);
+          int h = get_int("height", 860);
+          bool max = get_bool("maximized", false);
+          if (w >= 960 && h >= 640 && w <= 4096 && h <= 2400 &&
+              x > -2000 && x < 6000 && y > -2000 && y < 4000) {
+            SetWindowPos(self_hwnd, nullptr, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+          }
+          if (max) {
+            ShowWindow(self_hwnd, SW_MAXIMIZE);
+          }
+          result->Success(flutter::EncodableValue(true));
+        } else if (name == "startDrag") {
+          ReleaseCapture();
+          SendMessage(self_hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+          result->Success(flutter::EncodableValue(true));
+        } else if (name == "minimize") {
+          ShowWindow(self_hwnd, SW_MINIMIZE);
+          result->Success(flutter::EncodableValue(true));
+        } else if (name == "toggleMaximize") {
+          bool now_max = IsZoomed(self_hwnd) == TRUE;
+          ShowWindow(self_hwnd, now_max ? SW_RESTORE : SW_MAXIMIZE);
+          NotifyWindowStateChanged();
+          result->Success(flutter::EncodableValue(!now_max));
+        } else if (name == "isMaximized") {
+          result->Success(flutter::EncodableValue(IsZoomed(self_hwnd) == TRUE));
+        } else if (name == "closeWindow") {
+          if (close_to_tray_ && !force_quit_) {
+            ShowWindow(self_hwnd, SW_HIDE);
+            result->Success(flutter::EncodableValue("hidden"));
+          } else {
+            result->Success(flutter::EncodableValue("shutting_down"));
+            BeginGracefulShutdown();
+          }
+        } else if (name == "confirmShutdown") {
+          result->Success(flutter::EncodableValue(true));
+          CompleteGracefulShutdown();
+        } else if (name == "quitApp") {
+          result->Success(flutter::EncodableValue(true));
+          BeginGracefulShutdown();
+        } else if (name == "setDarkFrame") {
+          dark_frame_ = get_bool("dark", true);
+          BOOL d = dark_frame_ ? TRUE : FALSE;
+          DwmSetWindowAttribute(self_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d,
+                                sizeof(d));
+          result->Success(flutter::EncodableValue(dark_frame_));
+        } else {
+          result->NotImplemented();
+        }
+      });
+
+  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  InitTrayIcon();
+
+  flutter_controller_->engine()->SetNextFrameCallback([&]() {
+    this->Show();
+  });
+  flutter_controller_->ForceRedraw();
+
+  return true;
+}
+
+void FlutterWindow::OnDestroy() {
+  KillTimer(GetHandle(), kShutdownTimerId);
+  RemoveTrayIcon();
+  win_channel_.reset();
+  if (flutter_controller_) {
+    flutter_controller_ = nullptr;
+  }
+  Win32Window::OnDestroy();
+}
+
+LRESULT
+FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
+                              WPARAM const wparam,
+                              LPARAM const lparam) noexcept {
+  if (message == kWmPilotWake) {
+    RestoreAndFocus();
+    return 0;
+  }
+
+  if (message == WM_TIMER && wparam == kShutdownTimerId) {
+    CompleteGracefulShutdown();
+    return 0;
+  }
+
+  if (message == kWmPilotTray) {
+    if (lparam == WM_LBUTTONUP || lparam == WM_LBUTTONDBLCLK) {
+      RestoreAndFocus();
+      return 0;
+    }
+    if (lparam == WM_RBUTTONUP || lparam == WM_CONTEXTMENU) {
+      ShowTrayContextMenu();
+      return 0;
+    }
+  }
+
+  if (message == WM_NCCALCSIZE && wparam == TRUE) {
+    if (IsZoomed(hwnd)) {
+      auto* params = reinterpret_cast<NCCALCSIZE_PARAMS*>(lparam);
+      int pad_x = GetSystemMetrics(SM_CXSIZEFRAME) +
+                  GetSystemMetrics(SM_CXPADDEDBORDER);
+      int pad_y = GetSystemMetrics(SM_CYSIZEFRAME) +
+                  GetSystemMetrics(SM_CXPADDEDBORDER);
+      params->rgrc[0].left += pad_x;
+      params->rgrc[0].top += pad_y;
+      params->rgrc[0].right -= pad_x;
+      params->rgrc[0].bottom -= pad_y;
+    }
+    return 0;
+  }
+
+  if (message == WM_NCHITTEST) {
+    if (!IsZoomed(hwnd)) {
+      POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+      RECT rc;
+      GetWindowRect(hwnd, &rc);
+      constexpr int border = 7;
+      bool left = pt.x < rc.left + border;
+      bool right = pt.x >= rc.right - border;
+      bool top = pt.y < rc.top + border;
+      bool bottom = pt.y >= rc.bottom - border;
+      if (top && left) return HTTOPLEFT;
+      if (top && right) return HTTOPRIGHT;
+      if (bottom && left) return HTBOTTOMLEFT;
+      if (bottom && right) return HTBOTTOMRIGHT;
+      if (left) return HTLEFT;
+      if (right) return HTRIGHT;
+      if (top) return HTTOP;
+      if (bottom) return HTBOTTOM;
+    }
+  }
+
+  if (message == WM_CLOSE) {
+    if (close_to_tray_ && !force_quit_) {
+      ShowWindow(hwnd, SW_HIDE);
+      return 0;
+    }
+    if (!shutdown_ack_) {
+      BeginGracefulShutdown();
+      return 0;
+    }
+    RemoveTrayIcon();
+  }
+
+  if (message == WM_EXITSIZEMOVE) {
+    NotifyWindowBoundsChanged();
+  }
+
+  if (message == WM_SIZE) {
+    NotifyWindowStateChanged();
+  }
+
+  if (flutter_controller_) {
+    std::optional<LRESULT> result =
+        flutter_controller_->HandleTopLevelWindowProc(hwnd, message, wparam,
+                                                      lparam);
+    if (result) {
+      return *result;
+    }
+  }
+
+  switch (message) {
+    case WM_FONTCHANGE:
+      if (flutter_controller_ && flutter_controller_->engine()) {
+        flutter_controller_->engine()->ReloadSystemFonts();
+      }
+      break;
+    case WM_GETMINMAXINFO: {
+      auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
+      mmi->ptMinTrackSize.x = 960;
+      mmi->ptMinTrackSize.y = 640;
+      return 0;
+    }
+  }
+
+  return Win32Window::MessageHandler(hwnd, message, wparam, lparam);
+}

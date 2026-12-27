@@ -1,0 +1,147 @@
+import 'package:flutter/material.dart';
+import 'package:flutter_test/flutter_test.dart';
+import 'package:ftlnav_pilot/main.dart';
+import 'package:ftlnav_pilot/models.dart';
+import 'package:ftlnav_pilot/pilot_controller.dart';
+import 'package:ftlnav_pilot/widgets/geo_map_widget.dart';
+import 'package:ftlnav_pilot/widgets/sparkline_card.dart';
+
+PilotOverview _sampleOverview({String skin = 'command-deck', String themeMode = 'dark'}) {
+  return PilotOverview.fromJson({
+    'version': '0.2.0-alpha.1',
+    'license': 'GPL-3.0-only',
+    'storage_backend': 'Windows DPAPI',
+    'data_dir': 'C:/Temp/PilotTest',
+    'lan_ip': '192.168.31.205',
+    'tun_admin_available': false,
+    'wintun_present': true,
+    'geoip_mmdb_loaded': true,
+    'auto_start_enabled': false,
+    'memory': {'app_bytes': 195000000, 'core_bytes': 48000000, 'total_bytes': 243000000},
+    'service_probes': [
+      {'id': 'google', 'name': 'Google', 'url': 'https://www.google.com/generate_204', 'pinned': true, 'ok': true, 'latency_ms': 185, 'checked_at': 1700000000},
+      {'id': 'github', 'name': 'GitHub', 'url': 'https://github.com', 'pinned': true, 'ok': true, 'latency_ms': 240, 'checked_at': 1700000000},
+    ],
+    'service_probes_catalog': [
+      {'id': 'google', 'name': 'Google', 'url': 'https://www.google.com/generate_204', 'pinned': true, 'enabled': true},
+      {'id': 'github', 'name': 'GitHub', 'url': 'https://github.com', 'pinned': true, 'enabled': true},
+      {'id': 'youtube', 'name': 'YouTube', 'url': 'https://www.youtube.com', 'pinned': true, 'enabled': true},
+      {'id': 'chatgpt', 'name': 'ChatGPT', 'url': 'https://chatgpt.com', 'pinned': false, 'enabled': true},
+    ],
+    'service_probes_revision': 3,
+    'service_probes_sync_status': 'synced_hub_rev_3',
+    'engine': {
+      'state': 'running',
+      'engine_name': 'mihomo',
+      'version': 'v1.19.36',
+      'mixed_port': 17890,
+      'allow_lan': true,
+      'uptime_secs': 3661,
+      'pid': 12345,
+      'job_object_active': true,
+    },
+    'system_proxy': {'enabled_by_pilot': false, 'guarded_disabled': true},
+    'settings': {
+      'mixed_port': 17890,
+      'routing_mode': 'rule',
+      'system_proxy_auto': false,
+      'allow_lan': true,
+      'tun_enabled': false,
+      'dns_capture': false,
+      'auto_start': false,
+      'close_to_tray': true,
+      'exit_ip_mode': 'proxy',
+      'skin': skin,
+      'theme_mode': themeMode,
+      'language': 'zh-CN',
+      'delay_test_url': 'https://www.gstatic.com/generate_204',
+      'poll_interval_ms': 1000,
+    },
+    'profiles': [],
+    'pending_pairings': [],
+    'telemetry': {
+      'upload_bps': 12400,
+      'download_bps': 94200,
+      'peak_upload_bps': 48000,
+      'peak_download_bps': 320000,
+      'upload_total_bytes': 10485760,
+      'download_total_bytes': 83886080,
+      'series': [
+        {'ts': 1, 'upload_bps': 1000, 'download_bps': 5000},
+        {'ts': 2, 'upload_bps': 12400, 'download_bps': 94200},
+      ],
+      'active_connections': 4,
+      'connections': [],
+      'recent_requests': [],
+      'dns_queries': [],
+      'geo_map': {
+        'nodes': [
+          {'id': 'client-origin', 'label': 'Client', 'city': 'Beijing', 'lat': 39.9, 'lon': 116.4, 'disposition': 'DIRECT'},
+          {'id': 'lax', 'label': 'LAX', 'city': 'Los Angeles', 'lat': 34.05, 'lon': -118.24, 'disposition': 'PROXY'},
+        ],
+        'arcs': [
+          {'from_id': 'client-origin', 'to_id': 'lax', 'disposition': 'PROXY', 'active_connections': 4, 'total_bytes': 50000},
+        ],
+      },
+    },
+  });
+}
+
+void main() {
+  testWidgets('Desktop 1340x860 renders all 4 skins cleanly without overflow', (tester) async {
+    tester.view.physicalSize = const Size(1340, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    for (final skin in ['command-deck', 'flight-hud', 'classic', 'minimal']) {
+      final ctrl = PilotController()
+        ..initializing = false
+        ..overview = _sampleOverview(skin: skin);
+      await tester.pumpWidget(PilotApp(controller: ctrl));
+      await tester.pump(const Duration(milliseconds: 250));
+      expect(find.text('FTL Nav Pilot'), findsOneWidget);
+      expect(tester.takeException(), isNull, reason: 'Desktop skin $skin overflowed');
+    }
+  });
+
+  testWidgets('Mobile 390x844 Android adaptive shell renders cleanly without overflow', (tester) async {
+    tester.view.physicalSize = const Size(390, 844);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final ctrl = PilotController()
+      ..initializing = false
+      ..overview = _sampleOverview(skin: 'command-deck');
+    await tester.pumpWidget(PilotApp(controller: ctrl));
+    await tester.pump(const Duration(milliseconds: 250));
+    expect(find.text('FTL Nav Pilot'), findsOneWidget);
+    expect(find.byType(NavigationBar), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('GeoFlowMapWidget switches between 2D and 3D solar globe smoothly', (tester) async {
+    final p = PilotPalette.resolve('flight-hud', 'dark', Brightness.dark);
+    final ov = _sampleOverview(skin: 'flight-hud');
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: SizedBox(
+            width: 520,
+            height: 240,
+            child: GeoFlowMapWidget(
+              palette: p,
+              nodes: ov.telemetry.geoNodes,
+              arcs: ov.telemetry.geoArcs,
+              isZh: true,
+            ),
+          ),
+        ),
+      ),
+    );
+    expect(find.text('2D'), findsOneWidget);
+    expect(find.text('3D'), findsOneWidget);
+    await tester.tap(find.text('3D'));
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+}
