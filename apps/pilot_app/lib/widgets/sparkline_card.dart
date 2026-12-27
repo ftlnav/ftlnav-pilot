@@ -234,6 +234,7 @@ class SparklineStatCard extends StatelessWidget {
                   style: TextStyle(fontSize: 10.5, color: palette.muted, fontFeatures: const [FontFeature.tabularFigures()]),
                 ),
               ),
+              const SizedBox(width: 22),
             ],
           ),
           const SizedBox(height: 5),

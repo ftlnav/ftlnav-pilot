@@ -1,7 +1,7 @@
 name: ftlnav_pilot
 description: FTL Nav Pilot — Unified Windows & Android Client (Flutter GPU + In-Process Rust FFI pilot-core)
 publish_to: 'none'
-version: 0.2.0-alpha.1+2
+version: 0.2.0-alpha.2+3
 
 environment:
   sdk: '>=3.4.0 <4.0.0'
@@ -16,3 +16,5 @@ dev_dependencies:
 
 flutter:
   uses-material-design: true
+  assets:
+    - assets/app_icon.png

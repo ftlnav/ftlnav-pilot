@@ -89,13 +89,13 @@ BEGIN
     BEGIN
         BLOCK "040904e4"
         BEGIN
-            VALUE "CompanyName", "dev.ftlnav" "\0"
-            VALUE "FileDescription", "ftlnav_pilot" "\0"
+            VALUE "CompanyName", "FTL Navigation" "\0"
+            VALUE "FileDescription", "FTL Nav Pilot" "\0"
             VALUE "FileVersion", VERSION_AS_STRING "\0"
-            VALUE "InternalName", "ftlnav_pilot" "\0"
-            VALUE "LegalCopyright", "Copyright (C) 2026 dev.ftlnav. All rights reserved." "\0"
-            VALUE "OriginalFilename", "ftlnav_pilot.exe" "\0"
-            VALUE "ProductName", "ftlnav_pilot" "\0"
+            VALUE "InternalName", "ftlnav-pilot" "\0"
+            VALUE "LegalCopyright", "Copyright (C) 2026 FTL Navigation (GPL-3.0-only)." "\0"
+            VALUE "OriginalFilename", "ftlnav-pilot.exe" "\0"
+            VALUE "ProductName", "FTL Nav Pilot" "\0"
             VALUE "ProductVersion", VERSION_AS_STRING "\0"
         END
     END

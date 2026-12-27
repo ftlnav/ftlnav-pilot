@@ -226,6 +226,8 @@ class PilotSettings {
   final bool dnsCapture;
   final bool autoStart;
   final bool closeToTray;
+  final List<String>? dashboardLayout;
+  final List<String> hiddenCards;
   final String? geoipMmdbPath;
   final String exitIpMode;
   final String? mihomoBinaryPath;
@@ -245,6 +247,8 @@ class PilotSettings {
     required this.dnsCapture,
     required this.autoStart,
     required this.closeToTray,
+    this.dashboardLayout,
+    this.hiddenCards = const [],
     this.geoipMmdbPath,
     required this.exitIpMode,
     this.mihomoBinaryPath,
@@ -265,6 +269,8 @@ class PilotSettings {
         dnsCapture: (j['dns_capture'] ?? false) as bool,
         autoStart: (j['auto_start'] ?? false) as bool,
         closeToTray: (j['close_to_tray'] ?? true) as bool,
+        dashboardLayout: (j['dashboard_layout'] as List?)?.map((e) => e.toString()).toList(),
+        hiddenCards: ((j['hidden_cards'] as List?) ?? const []).map((e) => e.toString()).toList(),
         geoipMmdbPath: j['geoip_mmdb_path'] as String?,
         exitIpMode: (j['exit_ip_mode'] ?? 'proxy') as String,
         mihomoBinaryPath: j['mihomo_binary_path'] as String?,
@@ -284,6 +290,9 @@ class PilotSettings {
     bool? dnsCapture,
     bool? autoStart,
     bool? closeToTray,
+    List<String>? dashboardLayout,
+    bool clearDashboardLayout = false,
+    List<String>? hiddenCards,
     String? geoipMmdbPath,
     bool clearGeoip = false,
     String? mihomoBinaryPath,
@@ -300,6 +309,8 @@ class PilotSettings {
     m['dns_capture'] = dnsCapture ?? this.dnsCapture;
     m['auto_start'] = autoStart ?? this.autoStart;
     m['close_to_tray'] = closeToTray ?? this.closeToTray;
+    m['dashboard_layout'] = clearDashboardLayout ? null : (dashboardLayout ?? this.dashboardLayout);
+    m['hidden_cards'] = hiddenCards ?? this.hiddenCards;
     m['geoip_mmdb_path'] = clearGeoip ? null : (geoipMmdbPath ?? this.geoipMmdbPath);
     m['mihomo_binary_path'] = clearMihomo ? null : (mihomoBinaryPath ?? this.mihomoBinaryPath);
     m['skin'] = skin ?? this.skin;
