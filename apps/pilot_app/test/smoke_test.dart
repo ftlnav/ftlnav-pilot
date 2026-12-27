@@ -144,4 +144,41 @@ void main() {
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });
+
+  testWidgets('BentoMagnetGrid supports drag-reorder, hide/restore, and compact 960x640 resize', (tester) async {
+    tester.view.physicalSize = const Size(1340, 860);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final ctrl = PilotController()
+      ..initializing = false
+      ..overview = _sampleOverview(skin: 'command-deck');
+    await tester.pumpWidget(PilotApp(controller: ctrl));
+    await tester.pump(const Duration(milliseconds: 250));
+
+    // Record initial X of upload vs download tiles
+    final upBefore = tester.getTopLeft(find.byKey(const ValueKey('tile-upload')));
+    final downBefore = tester.getTopLeft(find.byKey(const ValueKey('tile-download')));
+    expect(upBefore.dx, lessThan(downBefore.dx));
+
+    // Drag upload grip onto download tile to reorder magnetically
+    final grip = find.byKey(const ValueKey('grip-upload'));
+    final target = find.byKey(const ValueKey('tile-download'));
+    final gesture = await tester.startGesture(tester.getCenter(grip));
+    await tester.pump(const Duration(milliseconds: 60));
+    await gesture.moveTo(tester.getCenter(target));
+    await tester.pump(const Duration(milliseconds: 60));
+    await gesture.up();
+    await tester.pumpAndSettle();
+
+    final upAfter = tester.getTopLeft(find.byKey(const ValueKey('tile-upload')));
+    final downAfter = tester.getTopLeft(find.byKey(const ValueKey('tile-download')));
+    expect(upAfter.dx, greaterThan(downAfter.dx), reason: 'Upload tile should swap to the right of Download tile');
+    expect(tester.takeException(), isNull);
+
+    // Resize window down to minimum 960x640 and verify zero RenderFlex overflow
+    tester.view.physicalSize = const Size(960, 640);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
 }

@@ -1,5 +1,6 @@
 #include "flutter_window.h"
 
+#include <commctrl.h>
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
 #include <windowsx.h>
@@ -18,6 +19,48 @@ constexpr UINT kTrayMenuModeGlobal = 2004;
 constexpr UINT kTrayMenuModeDirect = 2005;
 constexpr UINT kTrayMenuHide = 2006;
 constexpr UINT kTrayMenuQuit = 2007;
+constexpr UINT_PTR kResizeSubclassId = 7331;
+
+int ResizeBorderPx(HWND hwnd) {
+  UINT dpi = GetDpiForWindow(hwnd);
+  if (dpi == 0) dpi = 96;
+  return MulDiv(8, static_cast<int>(dpi), 96);
+}
+
+LRESULT HitTestEdge(HWND parent_hwnd, POINT pt) {
+  if (IsZoomed(parent_hwnd)) return HTCLIENT;
+  RECT rc;
+  if (!GetWindowRect(parent_hwnd, &rc)) return HTCLIENT;
+  const int b = ResizeBorderPx(parent_hwnd);
+  const bool left = pt.x < rc.left + b;
+  const bool right = pt.x >= rc.right - b;
+  const bool top = pt.y < rc.top + b;
+  const bool bottom = pt.y >= rc.bottom - b;
+  if (top && left) return HTTOPLEFT;
+  if (top && right) return HTTOPRIGHT;
+  if (bottom && left) return HTBOTTOMLEFT;
+  if (bottom && right) return HTBOTTOMRIGHT;
+  if (left) return HTLEFT;
+  if (right) return HTRIGHT;
+  if (top) return HTTOP;
+  if (bottom) return HTBOTTOM;
+  return HTCLIENT;
+}
+
+// Subclass the child FLUTTERVIEW window so edge/corner WM_NCHITTEST returns
+// HTTRANSPARENT, forwarding resize hit-testing natively to parent FlutterWindow.
+LRESULT CALLBACK ChildResizeSubclassProc(HWND hwnd, UINT msg, WPARAM wparam,
+                                         LPARAM lparam, UINT_PTR /*uid*/,
+                                         DWORD_PTR ref_data) {
+  if (msg == WM_NCHITTEST) {
+    HWND parent = reinterpret_cast<HWND>(ref_data);
+    POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    if (parent && HitTestEdge(parent, pt) != HTCLIENT) {
+      return HTTRANSPARENT;
+    }
+  }
+  return DefSubclassProc(hwnd, msg, wparam, lparam);
+}
 
 #ifndef DWMWA_USE_IMMERSIVE_DARK_MODE
 #define DWMWA_USE_IMMERSIVE_DARK_MODE 20
@@ -84,7 +127,8 @@ void FlutterWindow::CompleteGracefulShutdown() {
   shutdown_pending_ = false;
   shutdown_ack_ = true;
   RemoveTrayIcon();
-  DestroyWindow(hwnd);
+  // Post WM_CLOSE asynchronously to avoid re-entrant DestroyWindow inside MethodChannel.
+  PostMessageW(hwnd, WM_CLOSE, 0, 0);
 }
 
 void FlutterWindow::NotifyTrayCommand(const std::string& command) {
@@ -182,6 +226,17 @@ bool FlutterWindow::OnCreate() {
   }
 
   HWND hwnd = GetHandle();
+  HINSTANCE hinst = GetModuleHandle(nullptr);
+  app_icon_big_ = static_cast<HICON>(LoadImageW(
+      hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
+  app_icon_small_ = static_cast<HICON>(LoadImageW(
+      hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+  if (app_icon_big_) {
+    SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(app_icon_big_));
+  }
+  if (app_icon_small_) {
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app_icon_small_));
+  }
   MARGINS shadow = {0, 0, 0, 1};
   DwmExtendFrameIntoClientArea(hwnd, &shadow);
   BOOL dark = TRUE;
@@ -294,7 +349,12 @@ bool FlutterWindow::OnCreate() {
         }
       });
 
-  SetChildContent(flutter_controller_->view()->GetNativeWindow());
+  flutter_view_hwnd_ = flutter_controller_->view()->GetNativeWindow();
+  SetChildContent(flutter_view_hwnd_);
+  if (flutter_view_hwnd_) {
+    SetWindowSubclass(flutter_view_hwnd_, ChildResizeSubclassProc,
+                      kResizeSubclassId, reinterpret_cast<DWORD_PTR>(hwnd));
+  }
   InitTrayIcon();
 
   flutter_controller_->engine()->SetNextFrameCallback([&]() {
@@ -307,6 +367,19 @@ bool FlutterWindow::OnCreate() {
 
 void FlutterWindow::OnDestroy() {
   KillTimer(GetHandle(), kShutdownTimerId);
+  if (flutter_view_hwnd_) {
+    RemoveWindowSubclass(flutter_view_hwnd_, ChildResizeSubclassProc,
+                         kResizeSubclassId);
+    flutter_view_hwnd_ = nullptr;
+  }
+  if (app_icon_big_) {
+    DestroyIcon(app_icon_big_);
+    app_icon_big_ = nullptr;
+  }
+  if (app_icon_small_) {
+    DestroyIcon(app_icon_small_);
+    app_icon_small_ = nullptr;
+  }
   RemoveTrayIcon();
   win_channel_.reset();
   if (flutter_controller_) {
@@ -356,23 +429,10 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
   }
 
   if (message == WM_NCHITTEST) {
-    if (!IsZoomed(hwnd)) {
-      POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
-      RECT rc;
-      GetWindowRect(hwnd, &rc);
-      constexpr int border = 7;
-      bool left = pt.x < rc.left + border;
-      bool right = pt.x >= rc.right - border;
-      bool top = pt.y < rc.top + border;
-      bool bottom = pt.y >= rc.bottom - border;
-      if (top && left) return HTTOPLEFT;
-      if (top && right) return HTTOPRIGHT;
-      if (bottom && left) return HTBOTTOMLEFT;
-      if (bottom && right) return HTBOTTOMRIGHT;
-      if (left) return HTLEFT;
-      if (right) return HTRIGHT;
-      if (top) return HTTOP;
-      if (bottom) return HTBOTTOM;
+    POINT pt = {GET_X_LPARAM(lparam), GET_Y_LPARAM(lparam)};
+    LRESULT edge = HitTestEdge(hwnd, pt);
+    if (edge != HTCLIENT) {
+      return edge;
     }
   }
 

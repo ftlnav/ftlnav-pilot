@@ -42,6 +42,9 @@ class FlutterWindow : public Win32Window {
   flutter::DartProject project_;
   std::unique_ptr<flutter::FlutterViewController> flutter_controller_;
   std::unique_ptr<flutter::MethodChannel<flutter::EncodableValue>> win_channel_;
+  HWND flutter_view_hwnd_ = nullptr;
+  HICON app_icon_big_ = nullptr;
+  HICON app_icon_small_ = nullptr;
   NOTIFYICONDATAW tray_data_{};
   bool tray_installed_ = false;
   bool close_to_tray_ = true;

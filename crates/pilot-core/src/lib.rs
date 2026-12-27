@@ -67,6 +67,10 @@ pub struct PilotSettings {
     #[serde(default)]
     pub window_bounds: Option<WindowBounds>,
     #[serde(default)]
+    pub dashboard_layout: Option<Vec<String>>,
+    #[serde(default)]
+    pub hidden_cards: Vec<String>,
+    #[serde(default)]
     pub geoip_mmdb_path: Option<String>,
     #[serde(default = "default_exit_ip_mode")]
     pub exit_ip_mode: String, // "proxy" | "direct"
@@ -96,6 +100,8 @@ impl Default for PilotSettings {
             auto_start: false,
             close_to_tray: true,
             window_bounds: None,
+            dashboard_layout: None,
+            hidden_cards: Vec::new(),
             geoip_mmdb_path: None,
             exit_ip_mode: "proxy".into(),
             service_probe_targets: Vec::new(),
@@ -1278,23 +1284,22 @@ impl PilotCore {
             )?;
             let mobile_fd = if let Some((fd, mtu)) = st.mobile_tun_fd {
                 // Inject Android VpnService TUN file-descriptor block for Mihomo Meta gVisor stack.
-                if let Ok(mut doc) = serde_yaml::from_str::<serde_yaml::Mapping>(&rendered) {
-                    let mut tun = serde_yaml::Mapping::new();
-                    tun.insert("enable".into(), serde_yaml::Value::Bool(true));
-                    tun.insert("stack".into(), serde_yaml::Value::String("gvisor".into()));
-                    tun.insert("auto-route".into(), serde_yaml::Value::Bool(false));
-                    tun.insert("auto-detect-interface".into(), serde_yaml::Value::Bool(false));
-                    tun.insert("mtu".into(), serde_yaml::Value::Number(mtu.into()));
-                    tun.insert("file-descriptor".into(), serde_yaml::Value::Number(fd.into()));
-                    tun.insert(
-                        "dns-hijack".into(),
-                        serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("any:53".into())]),
-                    );
-                    doc.insert("tun".into(), serde_yaml::Value::Mapping(tun));
-                    if let Ok(updated) = serde_yaml::to_string(&doc) {
-                        rendered = updated;
-                    }
-                }
+                let mut doc = serde_yaml::from_str::<serde_yaml::Mapping>(&rendered)
+                    .context("parse runtime YAML for Android TUN injection")?;
+                let mut tun = serde_yaml::Mapping::new();
+                tun.insert("enable".into(), serde_yaml::Value::Bool(true));
+                tun.insert("stack".into(), serde_yaml::Value::String("gvisor".into()));
+                tun.insert("auto-route".into(), serde_yaml::Value::Bool(false));
+                tun.insert("auto-detect-interface".into(), serde_yaml::Value::Bool(false));
+                tun.insert("mtu".into(), serde_yaml::Value::Number(mtu.into()));
+                tun.insert("file-descriptor".into(), serde_yaml::Value::Number(fd.into()));
+                tun.insert(
+                    "dns-hijack".into(),
+                    serde_yaml::Value::Sequence(vec![serde_yaml::Value::String("any:53".into())]),
+                );
+                doc.insert("tun".into(), serde_yaml::Value::Mapping(tun));
+                rendered = serde_yaml::to_string(&doc)
+                    .context("serialize Android TUN runtime YAML")?;
                 Some(fd)
             } else {
                 None

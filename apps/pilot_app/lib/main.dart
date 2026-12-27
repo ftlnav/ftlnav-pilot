@@ -308,7 +308,10 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
         titleSpacing: 12,
         title: Row(
           children: [
-            Icon(Icons.explore_rounded, size: 20, color: p.accent),
+            ClipRRect(
+              borderRadius: BorderRadius.circular(5),
+              child: Image.asset('assets/app_icon.png', width: 20, height: 20, errorBuilder: (_, __, ___) => Icon(Icons.explore_rounded, size: 20, color: p.accent)),
+            ),
             const SizedBox(width: 8),
             Flexible(
               child: Text(
@@ -447,7 +450,10 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
                         onPressed: () => setState(() => _sidebarCollapsed = !_sidebarCollapsed),
                       ),
                     const SizedBox(width: 4),
-                    Icon(Icons.explore_rounded, size: 17, color: p.accent),
+                    ClipRRect(
+                      borderRadius: BorderRadius.circular(4),
+                      child: Image.asset('assets/app_icon.png', width: 18, height: 18, errorBuilder: (_, __, ___) => Icon(Icons.explore_rounded, size: 17, color: p.accent)),
+                    ),
                     const SizedBox(width: 7),
                     Text('FTL Nav Pilot', style: TextStyle(fontSize: 13, fontWeight: FontWeight.w800, color: p.text)),
                     const SizedBox(width: 8),
