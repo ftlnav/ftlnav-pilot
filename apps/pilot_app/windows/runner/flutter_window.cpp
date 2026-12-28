@@ -476,8 +476,8 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
       break;
     case WM_GETMINMAXINFO: {
       auto* mmi = reinterpret_cast<MINMAXINFO*>(lparam);
-      mmi->ptMinTrackSize.x = 960;
-      mmi->ptMinTrackSize.y = 640;
+      mmi->ptMinTrackSize.x = 760;
+      mmi->ptMinTrackSize.y = 560;
       return 0;
     }
   }
