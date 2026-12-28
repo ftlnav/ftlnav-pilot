@@ -24,9 +24,12 @@ class BentoMagnetTile {
   });
 }
 
-/// 12-column magnetic Bento grid supporting arbitrary drag-and-drop reordering,
-/// per-tile visibility toggling, equal-height row packing, and smooth responsive
-/// resizing across arbitrary window dimensions without overflow.
+/// 12-column real-time animated magnetic Bento grid.
+///
+/// Uses absolute `AnimatedPositioned` rects computed from live 12-column row packing:
+/// while dragging any tile, surrounding tiles smoothly glide in real time (`240ms`,
+/// `Curves.easeOutCubic`) to preview the exact landing layout and highlight the
+/// glowing magnetic drop slot before release.
 class BentoMagnetGrid extends StatefulWidget {
   final PilotPalette palette;
   final bool isZh;
@@ -58,14 +61,32 @@ class BentoMagnetGrid extends StatefulWidget {
 }
 
 class _BentoMagnetGridState extends State<BentoMagnetGrid> {
-  String? _hoveredTargetId;
   String? _draggingId;
+  List<String>? _previewOrder;
+  List<String>? _orderAtDragStart;
+  DateTime _lastSwapTime = DateTime.fromMillisecondsSinceEpoch(0);
+  String? _lastSwapTargetId;
+  Offset? _lastSwapOffset;
+
+  List<String> _canonicalOrder() {
+    final valid = {for (final t in widget.tiles) t.id};
+    final out = <String>[];
+    final seen = <String>{};
+    for (final id in widget.order) {
+      if (valid.contains(id) && seen.add(id)) out.add(id);
+    }
+    for (final t in widget.tiles) {
+      if (seen.add(t.id)) out.add(t.id);
+    }
+    return out;
+  }
 
   List<BentoMagnetTile> _orderedVisibleTiles() {
+    final activeOrder = _previewOrder ?? _canonicalOrder();
     final byId = {for (final t in widget.tiles) t.id: t};
     final seen = <String>{};
     final out = <BentoMagnetTile>[];
-    for (final id in widget.order) {
+    for (final id in activeOrder) {
       final t = byId[id];
       if (t != null && seen.add(id) && !widget.hiddenIds.contains(id)) {
         out.add(t);
@@ -79,30 +100,69 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
     return out;
   }
 
-  void _moveTile(String draggedId, String targetId) {
+  void _liveMoveTile(String draggedId, String targetId, [Offset? pointerOffset]) {
     if (draggedId == targetId) return;
-    final allIds = [
-      ...widget.order.where((id) => widget.tiles.any((t) => t.id == id)),
-      ...widget.tiles.map((t) => t.id).where((id) => !widget.order.contains(id)),
-    ];
-    final fromIdx = allIds.indexOf(draggedId);
-    final toIdx = allIds.indexOf(targetId);
-    if (fromIdx < 0 || toIdx < 0) return;
-    final next = List<String>.from(allIds);
-    final item = next.removeAt(fromIdx);
-    next.insert(toIdx, item);
-    widget.onReorder(next);
+    final now = DateTime.now();
+    // Anti-oscillation hysteresis when crossing boundaries of unequal-width tiles:
+    // prevent ping-ponging on the same target until either animation settles (260ms)
+    // AND the pointer actually moved purposefully (>24px) rather than resting/wiggling.
+    if (_lastSwapTargetId == targetId) {
+      if (now.difference(_lastSwapTime).inMilliseconds < 260) {
+        return;
+      }
+      if (pointerOffset != null &&
+          _lastSwapOffset != null &&
+          (pointerOffset - _lastSwapOffset!).distance < 24.0) {
+        return;
+      }
+    }
+    final current = List<String>.from(_previewOrder ?? _canonicalOrder());
+    final fromIdx = current.indexOf(draggedId);
+    final toIdx = current.indexOf(targetId);
+    if (fromIdx < 0 || toIdx < 0 || fromIdx == toIdx) return;
+
+    final moved = current.removeAt(fromIdx);
+    current.insert(toIdx, moved);
+    setState(() {
+      _previewOrder = current;
+      _lastSwapTime = now;
+      _lastSwapTargetId = targetId;
+      _lastSwapOffset = pointerOffset;
+    });
   }
 
-  /// Packs tiles into visual rows summing to <= 12 columns (or <= 6 on narrow desktops).
+  void _finishDrag() {
+    final finalOrder = _previewOrder;
+    final startOrder = _orderAtDragStart;
+    setState(() {
+      _draggingId = null;
+      _previewOrder = null;
+      _orderAtDragStart = null;
+      _lastSwapTargetId = null;
+      _lastSwapOffset = null;
+    });
+    if (finalOrder != null && startOrder != null) {
+      var changed = finalOrder.length != startOrder.length;
+      if (!changed) {
+        for (var i = 0; i < finalOrder.length; i++) {
+          if (finalOrder[i] != startOrder[i]) {
+            changed = true;
+            break;
+          }
+        }
+      }
+      if (changed) {
+        widget.onReorder(finalOrder);
+      }
+    }
+  }
+
   List<List<BentoMagnetTile>> _packRows(List<BentoMagnetTile> items, int maxCols) {
     final rows = <List<BentoMagnetTile>>[];
     var current = <BentoMagnetTile>[];
     var used = 0;
     for (final item in items) {
-      final effSpan = maxCols == 12
-          ? item.colSpan
-          : (item.colSpan >= 6 ? 6 : 3);
+      final effSpan = maxCols == 12 ? item.colSpan : (item.colSpan >= 6 ? 6 : 3);
       if (current.isNotEmpty && used + effSpan > maxCols) {
         rows.add(current);
         current = <BentoMagnetTile>[];
@@ -113,6 +173,63 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
     }
     if (current.isNotEmpty) rows.add(current);
     return rows;
+  }
+
+  ({Map<String, Rect> rects, double totalHeight}) _computeLayout(
+    List<BentoMagnetTile> visible,
+    double availWidth,
+    double availHeight,
+  ) {
+    const gap = 10.0;
+    final maxCols = availWidth >= 980 ? 12 : 6;
+    final rows = _packRows(visible, maxCols);
+
+    final naturalHeights = <double>[
+      for (final row in rows)
+        row.fold<double>(60.0, (m, t) => math.max(m, t.minHeight)),
+    ];
+    final totalGaps = rows.length > 1 ? gap * (rows.length - 1) : 0.0;
+    final naturalTotal = naturalHeights.fold<double>(0.0, (a, b) => a + b) + totalGaps;
+    final extraSpace = math.max(0.0, availHeight - naturalTotal);
+
+    final expandIndices = <int>[
+      for (var i = 0; i < rows.length; i++)
+        if (rows[i].any((t) => t.expandVertical)) i,
+    ];
+    final rowHeights = List<double>.from(naturalHeights);
+    if (extraSpace > 0 && expandIndices.isNotEmpty) {
+      final perRow = extraSpace / expandIndices.length;
+      for (final idx in expandIndices) {
+        rowHeights[idx] += perRow;
+      }
+    }
+
+    final rects = <String, Rect>{};
+    double y = 0.0;
+    for (var r = 0; r < rows.length; r++) {
+      final row = rows[r];
+      final h = rowHeights[r];
+      final totalSpan = row.fold<int>(
+        0,
+        (sum, t) => sum + (maxCols == 12 ? t.colSpan : (t.colSpan >= 6 ? 6 : 3)),
+      );
+      final rowGapTotal = row.length > 1 ? gap * (row.length - 1) : 0.0;
+      final usableW = math.max(10.0, availWidth - rowGapTotal);
+
+      double x = 0.0;
+      for (var c = 0; c < row.length; c++) {
+        final tile = row[c];
+        final effSpan = maxCols == 12 ? tile.colSpan : (tile.colSpan >= 6 ? 6 : 3);
+        final w = c == row.length - 1
+            ? math.max(10.0, availWidth - x)
+            : (usableW * (effSpan / totalSpan));
+        rects[tile.id] = Rect.fromLTWH(x, y, w, h);
+        x += w + gap;
+      }
+      y += h + (r < rows.length - 1 ? gap : 0.0);
+    }
+
+    return (rects: rects, totalHeight: math.max(y, availHeight));
   }
 
   @override
@@ -129,7 +246,7 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
           padding: const EdgeInsets.only(bottom: 7),
           child: Row(
             children: [
-              if (widget.editMode)
+              if (widget.editMode || _draggingId != null)
                 Container(
                   padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
                   decoration: BoxDecoration(
@@ -143,7 +260,9 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
                       Icon(Icons.drag_indicator_rounded, size: 13, color: p.accent),
                       const SizedBox(width: 4),
                       Text(
-                        isZh ? '磁贴排版模式：拖拽任意卡片互换位置' : 'Magnet Edit: Drag any tile to reorder',
+                        _draggingId != null
+                            ? (isZh ? '实时预览磁贴位置中 · 松手即吸附定位' : 'Live magnetic preview · Release to snap')
+                            : (isZh ? '磁贴排版模式：拖拽任意卡片实时预览位置' : 'Magnet Edit: Drag any tile for live reflow'),
                         style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: p.accent),
                       ),
                     ],
@@ -151,7 +270,7 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
                 )
               else
                 Text(
-                  isZh ? '驾驶舱 · 可按住磁贴右上角握把自由拖拽排版' : 'Cockpit · Drag any tile grip to reorder',
+                  isZh ? '驾驶舱 · 按住磁贴右上角握把可实时拖拽重排' : 'Cockpit · Drag any tile grip for live reorder',
                   style: TextStyle(fontSize: 11, color: p.muted),
                 ),
               const Spacer(),
@@ -217,7 +336,7 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
           ),
         ),
 
-        // Hidden tiles restore chips (shown when any card is hidden)
+        // Hidden tiles restore chips
         if (hiddenTiles.isNotEmpty)
           Padding(
             padding: const EdgeInsets.only(bottom: 7),
@@ -256,64 +375,37 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
             ),
           ),
 
-        // Responsive 12-column magnetic rows
+        // Real-Time Animated 12-Column Magnetic Stack
         Expanded(
           child: LayoutBuilder(
             builder: (context, constraints) {
-              const gap = 10.0;
-              final maxCols = constraints.maxWidth >= 980 ? 12 : 6;
-              final rows = _packRows(visible, maxCols);
-              final naturalHeights = <double>[
-                for (final row in rows)
-                  row.fold<double>(64.0, (m, t) => math.max(m, t.minHeight)),
-              ];
-              final totalGaps = rows.length > 1 ? gap * (rows.length - 1) : 0.0;
-              final naturalTotal = naturalHeights.fold<double>(0.0, (a, b) => a + b) + totalGaps;
-              final extraSpace = math.max(0.0, constraints.maxHeight - naturalTotal);
+              final layout = _computeLayout(visible, constraints.maxWidth, constraints.maxHeight);
+              final needsScroll = layout.totalHeight > constraints.maxHeight + 1.5;
 
-              // Distribute remaining vertical viewport space to rows containing expandable tiles (e.g. Activity / Groups)
-              final expandIndices = <int>[
-                for (var i = 0; i < rows.length; i++)
-                  if (rows[i].any((t) => t.expandVertical)) i,
-              ];
-              final rowHeights = List<double>.from(naturalHeights);
-              if (extraSpace > 0 && expandIndices.isNotEmpty) {
-                final perRow = extraSpace / expandIndices.length;
-                for (final idx in expandIndices) {
-                  rowHeights[idx] += perRow;
-                }
-              }
-
-              final content = Column(
-                children: [
-                  for (var r = 0; r < rows.length; r++) ...[
-                    if (r > 0) const SizedBox(height: gap),
-                    SizedBox(
-                      height: rowHeights[r],
-                      child: Row(
-                        crossAxisAlignment: CrossAxisAlignment.stretch,
-                        children: [
-                          for (var c = 0; c < rows[r].length; c++) ...[
-                            if (c > 0) const SizedBox(width: gap),
-                            Expanded(
-                              flex: maxCols == 12
-                                  ? rows[r][c].colSpan
-                                  : (rows[r][c].colSpan >= 6 ? 6 : 3),
-                              child: _buildMagnetTile(context, rows[r][c], rowHeights[r], constraints.maxWidth),
-                            ),
-                          ],
-                        ],
-                      ),
-                    ),
+              final stack = SizedBox(
+                width: constraints.maxWidth,
+                height: layout.totalHeight,
+                child: Stack(
+                  clipBehavior: Clip.none,
+                  children: [
+                    // Render in stable widget.tiles order so Flutter keeps each tile's
+                    // AnimatedPositioned State identity intact across live swaps!
+                    for (final tile in widget.tiles)
+                      if (layout.rects.containsKey(tile.id))
+                        _buildAnimatedTile(
+                          context,
+                          tile,
+                          layout.rects[tile.id]!,
+                          constraints.maxWidth,
+                        ),
                   ],
-                ],
+                ),
               );
 
-              // Scroll smoothly when window is resized very short (e.g. 960x640); lock cleanly when full viewport fits
-              if (naturalTotal > constraints.maxHeight + 1.0) {
-                return SingleChildScrollView(child: content);
+              if (needsScroll) {
+                return SingleChildScrollView(child: stack);
               }
-              return content;
+              return stack;
             },
           ),
         ),
@@ -321,36 +413,60 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
     );
   }
 
-  Widget _buildMagnetTile(BuildContext context, BentoMagnetTile tile, double rowHeight, double viewportWidth) {
+  Widget _buildAnimatedTile(
+    BuildContext context,
+    BentoMagnetTile tile,
+    Rect rect,
+    double viewportWidth,
+  ) {
     final p = widget.palette;
-    final isHovered = _hoveredTargetId == tile.id && _draggingId != null && _draggingId != tile.id;
     final isDragging = _draggingId == tile.id;
+    final radius = BorderRadius.circular(p.isHud ? 7 : 14);
 
     Widget buildFeedback() => Material(
           color: Colors.transparent,
-          elevation: 16,
-          borderRadius: BorderRadius.circular(14),
-          child: Opacity(
-            opacity: 0.9,
+          elevation: 22,
+          shadowColor: p.accent.withValues(alpha: 0.45),
+          borderRadius: radius,
+          child: Transform.scale(
+            scale: 1.02,
             child: SizedBox(
-              width: math.min(360.0, viewportWidth * 0.36),
-              height: math.min(rowHeight, 160.0),
+              width: math.min(rect.width, math.max(240.0, viewportWidth * 0.44)),
+              height: math.min(rect.height, 180.0),
               child: Container(
-                padding: const EdgeInsets.all(14),
                 decoration: BoxDecoration(
-                  color: p.surface,
-                  borderRadius: BorderRadius.circular(14),
-                  border: Border.all(color: p.accent, width: 2),
+                  color: p.surface.withValues(alpha: 0.96),
+                  borderRadius: radius,
+                  border: Border.all(color: p.accent, width: 2.0),
                 ),
-                child: Row(
+                clipBehavior: Clip.antiAlias,
+                child: Stack(
                   children: [
-                    Icon(Icons.drag_indicator_rounded, color: p.accent, size: 18),
-                    const SizedBox(width: 8),
-                    Expanded(
-                      child: Text(
-                        widget.isZh ? tile.labelZh : tile.labelEn,
-                        style: TextStyle(fontSize: 14, fontWeight: FontWeight.w800, color: p.text),
-                        overflow: TextOverflow.ellipsis,
+                    Positioned.fill(
+                      child: IgnorePointer(
+                        child: Opacity(
+                          opacity: 0.92,
+                          child: tile.builder(context, false),
+                        ),
+                      ),
+                    ),
+                    Positioned(
+                      top: 6,
+                      right: 6,
+                      child: Container(
+                        padding: const EdgeInsets.symmetric(horizontal: 7, vertical: 2),
+                        decoration: BoxDecoration(
+                          color: p.accent,
+                          borderRadius: BorderRadius.circular(999),
+                        ),
+                        child: Text(
+                          widget.isZh ? tile.labelZh : tile.labelEn,
+                          style: const TextStyle(
+                            fontSize: 10.5,
+                            fontWeight: FontWeight.w800,
+                            color: Colors.white,
+                          ),
+                        ),
                       ),
                     ),
                   ],
@@ -360,25 +476,62 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
           ),
         );
 
-    final innerCard = tile.builder(context, widget.editMode);
+    void onDragStart() {
+      final snap = _canonicalOrder();
+      setState(() {
+        _draggingId = tile.id;
+        _previewOrder = List<String>.from(snap);
+        _orderAtDragStart = List<String>.from(snap);
+        _lastSwapTargetId = null;
+      });
+    }
 
-    final tileStack = Stack(
+    // Glowing magnetic landing slot shown in real time via `childWhenDragging` (keeps Draggable mounted!)
+    final Widget dropSlot = AnimatedContainer(
+      duration: const Duration(milliseconds: 180),
+      decoration: BoxDecoration(
+        color: p.accent.withValues(alpha: p.isLight ? 0.12 : 0.16),
+        borderRadius: radius,
+        border: Border.all(color: p.accent, width: 2.0),
+      ),
+      child: Center(
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            Icon(Icons.ads_click_rounded, size: 15, color: p.accent),
+            const SizedBox(width: 6),
+            Flexible(
+              child: Text(
+                widget.isZh
+                    ? '${tile.labelZh} · 松手吸附此处'
+                    : '${tile.labelEn} · Drop here',
+                overflow: TextOverflow.ellipsis,
+                style: TextStyle(
+                  fontSize: 12,
+                  fontWeight: FontWeight.w700,
+                  color: p.accent,
+                ),
+              ),
+            ),
+          ],
+        ),
+      ),
+    );
+
+    final Widget normalCard = Stack(
       children: [
         Positioned.fill(
           child: AnimatedContainer(
-            duration: const Duration(milliseconds: 140),
+            duration: const Duration(milliseconds: 180),
             decoration: BoxDecoration(
-              borderRadius: BorderRadius.circular(p.isHud ? 7 : 14),
-              border: isHovered
-                  ? Border.all(color: p.accent, width: 2.2)
-                  : widget.editMode
-                      ? Border.all(color: p.accent.withValues(alpha: 0.38), width: 1.2)
-                      : null,
+              borderRadius: radius,
+              border: widget.editMode
+                  ? Border.all(color: p.accent.withValues(alpha: 0.42), width: 1.2)
+                  : null,
             ),
-            child: Opacity(opacity: isDragging ? 0.38 : 1.0, child: innerCard),
+            child: tile.builder(context, widget.editMode),
           ),
         ),
-        // Always-available subtle drag grip in top-right (or full-card drag + hide in edit mode)
         Positioned(
           top: 4,
           right: 4,
@@ -405,27 +558,33 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
                 ),
               Draggable<String>(
                 data: tile.id,
-                feedback: buildFeedback(),
-                onDragStarted: () => setState(() => _draggingId = tile.id),
-                onDragEnd: (_) => setState(() {
-                  _draggingId = null;
-                  _hoveredTargetId = null;
-                }),
+                dragAnchorStrategy: pointerDragAnchorStrategy,
+                feedback: FractionalTranslation(
+                  translation: const Offset(-0.5, -0.25),
+                  child: buildFeedback(),
+                ),
+                onDragStarted: onDragStart,
+                onDragEnd: (_) => _finishDrag(),
+                onDraggableCanceled: (_, __) => _finishDrag(),
                 child: Tooltip(
-                  message: widget.isZh ? '按住拖拽磁贴位置' : 'Drag tile to reorder',
+                  message: widget.isZh ? '按住拖拽实时调整磁贴位置' : 'Drag for live reorder',
                   child: MouseRegion(
                     cursor: SystemMouseCursors.grab,
                     child: Container(
                       key: ValueKey('grip-${tile.id}'),
                       padding: const EdgeInsets.all(3),
                       decoration: BoxDecoration(
-                        color: widget.editMode ? p.accentSoft : p.surfaceAlt.withValues(alpha: 0.65),
+                        color: widget.editMode
+                            ? p.accentSoft
+                            : p.surfaceAlt.withValues(alpha: 0.65),
                         borderRadius: BorderRadius.circular(6),
                       ),
                       child: Icon(
                         Icons.drag_indicator_rounded,
                         size: 13,
-                        color: widget.editMode ? p.accent : p.muted.withValues(alpha: 0.7),
+                        color: widget.editMode
+                            ? p.accent
+                            : p.muted.withValues(alpha: 0.72),
                       ),
                     ),
                   ),
@@ -437,43 +596,60 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
       ],
     );
 
-    final draggableTile = widget.editMode
+    // Keep Draggable mounted when dragging via `childWhenDragging` (and in normal grip-drag
+    // mode overlay `dropSlot` without unmounting the grip's Draggable!).
+    final Widget visualContent = widget.editMode
         ? Draggable<String>(
             data: tile.id,
-            feedback: buildFeedback(),
-            onDragStarted: () => setState(() => _draggingId = tile.id),
-            onDragEnd: (_) => setState(() {
-              _draggingId = null;
-              _hoveredTargetId = null;
-            }),
-            child: MouseRegion(cursor: SystemMouseCursors.grab, child: tileStack),
+            dragAnchorStrategy: pointerDragAnchorStrategy,
+            feedback: FractionalTranslation(
+              translation: const Offset(-0.5, -0.25),
+              child: buildFeedback(),
+            ),
+            childWhenDragging: dropSlot,
+            onDragStarted: onDragStart,
+            onDragEnd: (_) => _finishDrag(),
+            onDraggableCanceled: (_, __) => _finishDrag(),
+            child: MouseRegion(cursor: SystemMouseCursors.grab, child: normalCard),
           )
-        : tileStack;
+        : Stack(
+            children: [
+              Positioned.fill(
+                child: Opacity(opacity: isDragging ? 0.0 : 1.0, child: normalCard),
+              ),
+              if (isDragging) Positioned.fill(child: IgnorePointer(child: dropSlot)),
+            ],
+          );
 
-    return DragTarget<String>(
-      key: ValueKey('tile-${tile.id}'),
-      onWillAcceptWithDetails: (d) {
-        if (d.data != tile.id) {
-          if (_hoveredTargetId != tile.id) {
-            setState(() => _hoveredTargetId = tile.id);
+    final Widget interactiveChild = visualContent;
+
+    return AnimatedPositioned(
+      key: ValueKey('pos-${tile.id}'),
+      duration: const Duration(milliseconds: 240),
+      curve: Curves.easeOutCubic,
+      left: rect.left,
+      top: rect.top,
+      width: rect.width,
+      height: rect.height,
+      child: DragTarget<String>(
+        key: ValueKey('tile-${tile.id}'),
+        onWillAcceptWithDetails: (details) {
+          if (details.data != tile.id) {
+            _liveMoveTile(details.data, tile.id, details.offset);
+            return true;
           }
-          return true;
-        }
-        return false;
-      },
-      onLeave: (_) {
-        if (_hoveredTargetId == tile.id) {
-          setState(() => _hoveredTargetId = null);
-        }
-      },
-      onAcceptWithDetails: (d) {
-        setState(() {
-          _hoveredTargetId = null;
-          _draggingId = null;
-        });
-        _moveTile(d.data, tile.id);
-      },
-      builder: (context, _, __) => draggableTile,
+          return false;
+        },
+        onMove: (details) {
+          if (details.data != tile.id) {
+            _liveMoveTile(details.data, tile.id, details.offset);
+          }
+        },
+        onAcceptWithDetails: (details) {
+          _liveMoveTile(details.data, tile.id, details.offset);
+        },
+        builder: (context, _, __) => interactiveChild,
+      ),
     );
   }
 }

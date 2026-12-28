@@ -161,19 +161,27 @@ void main() {
     final downBefore = tester.getTopLeft(find.byKey(const ValueKey('tile-download')));
     expect(upBefore.dx, lessThan(downBefore.dx));
 
-    // Drag upload grip onto download tile to reorder magnetically
+    // Drag upload grip onto download tile and verify REAL-TIME live reflow BEFORE release!
     final grip = find.byKey(const ValueKey('grip-upload'));
     final target = find.byKey(const ValueKey('tile-download'));
     final gesture = await tester.startGesture(tester.getCenter(grip));
     await tester.pump(const Duration(milliseconds: 60));
     await gesture.moveTo(tester.getCenter(target));
-    await tester.pump(const Duration(milliseconds: 60));
+    // Frame 1: apply _previewOrder & kick off AnimatedPositioned; Frame 2: advance 240ms glide!
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final upMidDrag = tester.getTopLeft(find.byKey(const ValueKey('tile-upload')));
+    final downMidDrag = tester.getTopLeft(find.byKey(const ValueKey('tile-download')));
+    expect(upMidDrag.dx, greaterThan(downMidDrag.dx), reason: 'Tiles must glide to live preview positions DURING drag before release');
+    expect(find.textContaining('松手吸附此处'), findsOneWidget);
+
     await gesture.up();
     await tester.pumpAndSettle();
 
     final upAfter = tester.getTopLeft(find.byKey(const ValueKey('tile-upload')));
     final downAfter = tester.getTopLeft(find.byKey(const ValueKey('tile-download')));
-    expect(upAfter.dx, greaterThan(downAfter.dx), reason: 'Upload tile should swap to the right of Download tile');
+    expect(upAfter.dx, greaterThan(downAfter.dx), reason: 'Swapped order must persist after release');
     expect(tester.takeException(), isNull);
 
     // Resize window down to minimum 960x640 and verify zero RenderFlex overflow
