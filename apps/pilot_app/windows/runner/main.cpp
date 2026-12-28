@@ -1,5 +1,6 @@
 #include <flutter/dart_project.h>
 #include <flutter/flutter_view_controller.h>
+#include <shobjidl.h>
 #include <windows.h>
 
 #include <cstdlib>
@@ -21,6 +22,9 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE prev,
   if (!::AttachConsole(ATTACH_PARENT_PROCESS) && ::IsDebuggerPresent()) {
     CreateAndAttachConsole();
   }
+
+  // Bind an explicit Windows AppUserModelID so Windows 11 taskbar reliably displays our icon.
+  SetCurrentProcessExplicitAppUserModelID(L"FTLNav.Pilot.Desktop");
 
   // Single-instance Win32 Mutex guard (immune to Hyper-V/WSL2 TCP excluded port ranges).
   HANDLE single_mutex = nullptr;

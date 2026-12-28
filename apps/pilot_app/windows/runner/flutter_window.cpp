@@ -228,14 +228,17 @@ bool FlutterWindow::OnCreate() {
   HWND hwnd = GetHandle();
   HINSTANCE hinst = GetModuleHandle(nullptr);
   app_icon_big_ = static_cast<HICON>(LoadImageW(
-      hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 48, 48, LR_DEFAULTCOLOR));
+      hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+      GetSystemMetrics(SM_CXICON), GetSystemMetrics(SM_CYICON), LR_DEFAULTCOLOR));
   app_icon_small_ = static_cast<HICON>(LoadImageW(
-      hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON, 16, 16, LR_DEFAULTCOLOR));
+      hinst, MAKEINTRESOURCEW(IDI_APP_ICON), IMAGE_ICON,
+      GetSystemMetrics(SM_CXSMICON), GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR));
   if (app_icon_big_) {
     SendMessageW(hwnd, WM_SETICON, ICON_BIG, reinterpret_cast<LPARAM>(app_icon_big_));
   }
   if (app_icon_small_) {
     SendMessageW(hwnd, WM_SETICON, ICON_SMALL, reinterpret_cast<LPARAM>(app_icon_small_));
+    SendMessageW(hwnd, WM_SETICON, ICON_SMALL2, reinterpret_cast<LPARAM>(app_icon_small_));
   }
   MARGINS shadow = {0, 0, 0, 1};
   DwmExtendFrameIntoClientArea(hwnd, &shadow);
