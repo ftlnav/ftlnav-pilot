@@ -184,8 +184,29 @@ void main() {
     expect(upAfter.dx, greaterThan(downAfter.dx), reason: 'Swapped order must persist after release');
     expect(tester.takeException(), isNull);
 
-    // Resize window down to minimum 960x640 and verify zero RenderFlex overflow
+    // Resize window down to compact 960x640 (6-col desktop) and verify drag-reorder STILL works!
     tester.view.physicalSize = const Size(960, 640);
+    await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+    expect(find.byKey(const ValueKey('grip-upload')), findsOneWidget);
+
+    // Drag download back onto upload in narrow 960x640 6-col desktop mode!
+    final upNarrowBefore = tester.getTopLeft(find.byKey(const ValueKey('tile-upload')));
+    final downNarrowBefore = tester.getTopLeft(find.byKey(const ValueKey('tile-download')));
+    expect(upNarrowBefore.dx, greaterThan(downNarrowBefore.dx));
+
+    final narrowGrip = find.byKey(const ValueKey('grip-download'));
+    final narrowTarget = find.byKey(const ValueKey('tile-upload'));
+    final narrowGesture = await tester.startGesture(tester.getCenter(narrowGrip));
+    await tester.pump(const Duration(milliseconds: 60));
+    await narrowGesture.moveTo(tester.getCenter(narrowTarget));
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+
+    final downNarrowMid = tester.getTopLeft(find.byKey(const ValueKey('tile-download')));
+    final upNarrowMid = tester.getTopLeft(find.byKey(const ValueKey('tile-upload')));
+    expect(downNarrowMid.dx, greaterThan(upNarrowMid.dx), reason: 'Real-time magnet drag MUST remain active at narrow 960x640 desktop widths');
+    await narrowGesture.up();
     await tester.pumpAndSettle();
     expect(tester.takeException(), isNull);
   });

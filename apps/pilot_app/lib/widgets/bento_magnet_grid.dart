@@ -61,12 +61,35 @@ class BentoMagnetGrid extends StatefulWidget {
 }
 
 class _BentoMagnetGridState extends State<BentoMagnetGrid> {
+  final ScrollController _scrollCtrl = ScrollController();
+  final GlobalKey _viewportKey = GlobalKey();
   String? _draggingId;
   List<String>? _previewOrder;
   List<String>? _orderAtDragStart;
   DateTime _lastSwapTime = DateTime.fromMillisecondsSinceEpoch(0);
   String? _lastSwapTargetId;
   Offset? _lastSwapOffset;
+
+  @override
+  void dispose() {
+    _scrollCtrl.dispose();
+    super.dispose();
+  }
+
+  void _handleAutoScroll(PointerMoveEvent event) {
+    if (_draggingId == null || !_scrollCtrl.hasClients) return;
+    final box = _viewportKey.currentContext?.findRenderObject() as RenderBox?;
+    if (box == null) return;
+    final localY = box.globalToLocal(event.position).dy;
+    const edgeZone = 48.0;
+    const step = 14.0;
+    final maxScroll = _scrollCtrl.position.maxScrollExtent;
+    if (localY < edgeZone && _scrollCtrl.offset > 0) {
+      _scrollCtrl.jumpTo((_scrollCtrl.offset - step).clamp(0.0, maxScroll));
+    } else if (localY > box.size.height - edgeZone && _scrollCtrl.offset < maxScroll) {
+      _scrollCtrl.jumpTo((_scrollCtrl.offset + step).clamp(0.0, maxScroll));
+    }
+  }
 
   List<String> _canonicalOrder() {
     final valid = {for (final t in widget.tiles) t.id};
@@ -157,12 +180,18 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
     }
   }
 
+  int _effSpanFor(BentoMagnetTile item, int maxCols) {
+    if (maxCols >= 12) return item.colSpan;
+    if (maxCols >= 6) return item.colSpan >= 6 ? 6 : 3;
+    return 1;
+  }
+
   List<List<BentoMagnetTile>> _packRows(List<BentoMagnetTile> items, int maxCols) {
     final rows = <List<BentoMagnetTile>>[];
     var current = <BentoMagnetTile>[];
     var used = 0;
     for (final item in items) {
-      final effSpan = maxCols == 12 ? item.colSpan : (item.colSpan >= 6 ? 6 : 3);
+      final effSpan = _effSpanFor(item, maxCols);
       if (current.isNotEmpty && used + effSpan > maxCols) {
         rows.add(current);
         current = <BentoMagnetTile>[];
@@ -181,7 +210,7 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
     double availHeight,
   ) {
     const gap = 10.0;
-    final maxCols = availWidth >= 980 ? 12 : 6;
+    final maxCols = availWidth >= 960 ? 12 : (availWidth >= 520 ? 6 : 1);
     final rows = _packRows(visible, maxCols);
 
     final naturalHeights = <double>[
@@ -211,7 +240,7 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
       final h = rowHeights[r];
       final totalSpan = row.fold<int>(
         0,
-        (sum, t) => sum + (maxCols == 12 ? t.colSpan : (t.colSpan >= 6 ? 6 : 3)),
+        (sum, t) => sum + _effSpanFor(t, maxCols),
       );
       final rowGapTotal = row.length > 1 ? gap * (row.length - 1) : 0.0;
       final usableW = math.max(10.0, availWidth - rowGapTotal);
@@ -219,7 +248,7 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
       double x = 0.0;
       for (var c = 0; c < row.length; c++) {
         final tile = row[c];
-        final effSpan = maxCols == 12 ? tile.colSpan : (tile.colSpan >= 6 ? 6 : 3);
+        final effSpan = _effSpanFor(tile, maxCols);
         final w = c == row.length - 1
             ? math.max(10.0, availWidth - x)
             : (usableW * (effSpan / totalSpan));
@@ -241,39 +270,47 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
 
     return Column(
       children: [
-        // Compact magnetic layout toolbar (28px)
+        // Compact magnetic layout toolbar (28px, overflow-safe at all widths)
         Padding(
           padding: const EdgeInsets.only(bottom: 7),
           child: Row(
             children: [
-              if (widget.editMode || _draggingId != null)
-                Container(
-                  padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
-                  decoration: BoxDecoration(
-                    color: p.accentSoft,
-                    borderRadius: BorderRadius.circular(999),
-                    border: Border.all(color: p.accent.withValues(alpha: 0.55)),
-                  ),
-                  child: Row(
-                    mainAxisSize: MainAxisSize.min,
-                    children: [
-                      Icon(Icons.drag_indicator_rounded, size: 13, color: p.accent),
-                      const SizedBox(width: 4),
-                      Text(
-                        _draggingId != null
-                            ? (isZh ? '实时预览磁贴位置中 · 松手即吸附定位' : 'Live magnetic preview · Release to snap')
-                            : (isZh ? '磁贴排版模式：拖拽任意卡片实时预览位置' : 'Magnet Edit: Drag any tile for live reflow'),
-                        style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: p.accent),
-                      ),
-                    ],
-                  ),
-                )
-              else
-                Text(
-                  isZh ? '驾驶舱 · 按住磁贴右上角握把可实时拖拽重排' : 'Cockpit · Drag any tile grip for live reorder',
-                  style: TextStyle(fontSize: 11, color: p.muted),
+              Expanded(
+                child: Align(
+                  alignment: Alignment.centerLeft,
+                  child: (widget.editMode || _draggingId != null)
+                      ? Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 8, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: p.accentSoft,
+                            borderRadius: BorderRadius.circular(999),
+                            border: Border.all(color: p.accent.withValues(alpha: 0.55)),
+                          ),
+                          child: Row(
+                            mainAxisSize: MainAxisSize.min,
+                            children: [
+                              Icon(Icons.drag_indicator_rounded, size: 13, color: p.accent),
+                              const SizedBox(width: 4),
+                              Flexible(
+                                child: Text(
+                                  _draggingId != null
+                                      ? (isZh ? '实时预览磁贴位置中 · 松手即吸附定位' : 'Live magnetic preview · Release to snap')
+                                      : (isZh ? '磁贴排版模式：拖拽任意卡片实时预览位置' : 'Magnet Edit: Drag any tile for live reflow'),
+                                  overflow: TextOverflow.ellipsis,
+                                  style: TextStyle(fontSize: 11, fontWeight: FontWeight.w700, color: p.accent),
+                                ),
+                              ),
+                            ],
+                          ),
+                        )
+                      : Text(
+                          isZh ? '驾驶舱 · 按住磁贴右上角握把可实时拖拽重排' : 'Cockpit · Drag any tile grip for live reorder',
+                          overflow: TextOverflow.ellipsis,
+                          style: TextStyle(fontSize: 11, color: p.muted),
+                        ),
                 ),
-              const Spacer(),
+              ),
+              const SizedBox(width: 8),
               if (widget.editMode || hiddenTiles.isNotEmpty || widget.order.isNotEmpty)
                 Padding(
                   padding: const EdgeInsets.only(right: 6),
@@ -403,9 +440,16 @@ class _BentoMagnetGridState extends State<BentoMagnetGrid> {
               );
 
               if (needsScroll) {
-                return SingleChildScrollView(child: stack);
+                return Listener(
+                  key: _viewportKey,
+                  onPointerMove: _handleAutoScroll,
+                  child: SingleChildScrollView(
+                    controller: _scrollCtrl,
+                    child: stack,
+                  ),
+                );
               }
-              return stack;
+              return KeyedSubtree(key: _viewportKey, child: stack);
             },
           ),
         ),

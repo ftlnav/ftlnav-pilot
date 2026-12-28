@@ -224,28 +224,9 @@ class _DashboardPageState extends State<DashboardPage> {
 
     return LayoutBuilder(
       builder: (context, constraints) {
-        if (constraints.maxWidth < 820) {
-          return _buildMobileDashboard(
-            context: context,
-            p: p,
-            ctrl: ctrl,
-            ov: ov,
-            isZh: isZh,
-            isRunning: isRunning,
-            up: up,
-            down: down,
-            peakUp: peakUp,
-            peakDown: peakDown,
-            upPts: upPts,
-            downPts: downPts,
-            exitInfo: exitInfo,
-            activeProfile: activeProfile,
-            proxyGroups: proxyGroups,
-            cardProbes: cardProbes,
-            resById: resById,
-            tel: tel,
-          );
-        }
+        final isNarrowViewport = constraints.maxWidth < 460;
+        final vpnActive = Platform.isAndroid ? ctrl.androidVpnActive : (ov?.settings.tunEnabled ?? false);
+        final activeState = isRunning || (Platform.isAndroid && vpnActive);
         final tiles = <BentoMagnetTile>[
           BentoMagnetTile(
             id: 'status',
@@ -300,8 +281,17 @@ class _DashboardPageState extends State<DashboardPage> {
                                 ],
                               ),
                             ),
-                            const Spacer(),
-                            _exitModeToggle(p, ctrl, isZh),
+                            const SizedBox(width: 6),
+                            Expanded(
+                              child: Align(
+                                alignment: Alignment.centerRight,
+                                child: FittedBox(
+                                  fit: BoxFit.scaleDown,
+                                  alignment: Alignment.centerRight,
+                                  child: _exitModeToggle(p, ctrl, isZh),
+                                ),
+                              ),
+                            ),
                           ],
                         ),
                         const SizedBox(height: 10),
@@ -354,24 +344,30 @@ class _DashboardPageState extends State<DashboardPage> {
                       ],
                     ),
                   ),
-                  const SizedBox(width: 14),
+                  SizedBox(width: isNarrowViewport ? 8 : 14),
                   MouseRegion(
                     cursor: SystemMouseCursors.click,
                     child: GestureDetector(
                       onTap: ctrl.busy
                           ? null
-                          : () => ctrl.runAction(() => isRunning ? ctrl.client.stopEngine() : ctrl.client.startEngine()),
+                          : () {
+                              if (Platform.isAndroid) {
+                                ctrl.toggleAndroidVpn(!vpnActive);
+                              } else {
+                                ctrl.runAction(() => isRunning ? ctrl.client.stopEngine() : ctrl.client.startEngine());
+                              }
+                            },
                       child: AnimatedContainer(
                         duration: const Duration(milliseconds: 220),
                         curve: Curves.easeOutBack,
-                        width: 64,
-                        height: 64,
+                        width: isNarrowViewport ? 54 : 64,
+                        height: isNarrowViewport ? 54 : 64,
                         decoration: BoxDecoration(
                           borderRadius: BorderRadius.circular(p.isHud ? 12 : 22),
                           gradient: LinearGradient(
                             begin: Alignment.topLeft,
                             end: Alignment.bottomRight,
-                            colors: isRunning
+                            colors: activeState
                                 ? [p.accent, const Color(0xFF6366F1)]
                                 : [const Color(0xFF2563EB), const Color(0xFF3B82F6)],
                           ),
@@ -386,8 +382,8 @@ class _DashboardPageState extends State<DashboardPage> {
                         child: AnimatedSwitcher(
                           duration: const Duration(milliseconds: 180),
                           child: Icon(
-                            isRunning ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                            key: ValueKey(isRunning),
+                            activeState ? Icons.pause_rounded : Icons.play_arrow_rounded,
+                            key: ValueKey(activeState),
                             color: Colors.white,
                             size: 32,
                           ),
@@ -469,7 +465,7 @@ class _DashboardPageState extends State<DashboardPage> {
                           ('global', isZh ? '全局' : 'Global', Icons.public_rounded),
                           ('direct', isZh ? '直连' : 'Direct', Icons.call_made_rounded),
                         ])
-                          _modeSegment(p, ctrl, opt.$1, opt.$2, opt.$3),
+                          _modeSegment(p, ctrl, opt.$1, opt.$2, opt.$3, compact: isNarrowViewport),
                       ],
                     ),
                   ),
@@ -497,22 +493,28 @@ class _DashboardPageState extends State<DashboardPage> {
           ),
           BentoMagnetTile(
             id: 'virtual_nic',
-            labelZh: '虚拟网卡',
-            labelEn: 'Virtual NIC',
+            labelZh: Platform.isAndroid ? 'Android VPN' : '虚拟网卡',
+            labelEn: Platform.isAndroid ? 'Android VPN' : 'Virtual NIC',
             colSpan: 3,
             minHeight: 60,
             builder: (_, __) => _toggleTile(
               p: p,
-              icon: Icons.shield_rounded,
-              title: isZh ? '虚拟网卡' : 'Virtual NIC',
-              subtitle: (ov?.settings.tunEnabled ?? false)
-                  ? (isZh ? '运行中 (Wintun)' : 'Active (Wintun)')
-                  : (ov?.tunAdminAvailable ?? false)
-                      ? (isZh ? '已关闭' : 'Off')
-                      : (isZh ? '需 UAC 提权' : 'UAC Required'),
-              checked: ov?.settings.tunEnabled ?? false,
+              icon: Platform.isAndroid ? Icons.vpn_lock_rounded : Icons.shield_rounded,
+              title: Platform.isAndroid ? (isZh ? 'Android VPN' : 'Android VPN') : (isZh ? '虚拟网卡' : 'Virtual NIC'),
+              subtitle: Platform.isAndroid
+                  ? (vpnActive ? (isZh ? 'VpnService 运行中' : 'VpnService Active') : (isZh ? '点击授权接管流量' : 'Tap to authorize'))
+                  : (vpnActive
+                      ? (isZh ? '运行中 (Wintun)' : 'Active (Wintun)')
+                      : (ov?.tunAdminAvailable ?? false)
+                          ? (isZh ? '已关闭' : 'Off')
+                          : (isZh ? '需 UAC 提权' : 'UAC Required')),
+              checked: vpnActive,
               disabled: ctrl.busy,
               onChanged: (v) {
+                if (Platform.isAndroid) {
+                  ctrl.toggleAndroidVpn(v);
+                  return;
+                }
                 if (v && !(ov?.tunAdminAvailable ?? false)) {
                   _showTunElevateDialog(context);
                   return;
@@ -1207,7 +1209,7 @@ class _DashboardPageState extends State<DashboardPage> {
     );
   }
 
-  Widget _modeSegment(PilotPalette p, PilotController ctrl, String id, String label, IconData icon) {
+  Widget _modeSegment(PilotPalette p, PilotController ctrl, String id, String label, IconData icon, {bool compact = false}) {
     final active = (ctrl.overview?.settings.routingMode ?? 'rule') == id;
     return InkWell(
       borderRadius: BorderRadius.circular(8),
@@ -1215,7 +1217,7 @@ class _DashboardPageState extends State<DashboardPage> {
       child: AnimatedContainer(
         duration: const Duration(milliseconds: 170),
         curve: Curves.easeOutCubic,
-        padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 6),
+        padding: EdgeInsets.symmetric(horizontal: compact ? 8 : 14, vertical: 6),
         decoration: BoxDecoration(
           color: active ? p.accent : Colors.transparent,
           borderRadius: BorderRadius.circular(8),
@@ -1305,273 +1307,4 @@ class _DashboardPageState extends State<DashboardPage> {
           Text(label, style: TextStyle(fontSize: 10.5, color: p.muted)),
         ],
       );
-
-  Widget _buildMobileDashboard({
-    required BuildContext context,
-    required PilotPalette p,
-    required PilotController ctrl,
-    required PilotOverview? ov,
-    required bool isZh,
-    required bool isRunning,
-    required ({String num, String unit}) up,
-    required ({String num, String unit}) down,
-    required ({String num, String unit}) peakUp,
-    required ({String num, String unit}) peakDown,
-    required List<double> upPts,
-    required List<double> downPts,
-    required ExitIpInfo? exitInfo,
-    required ProfileEntry? activeProfile,
-    required List<ProxyNodeInfo> proxyGroups,
-    required List<ServiceProbeEntry> cardProbes,
-    required Map<String, ServiceProbeResult> resById,
-    required TelemetrySnapshot? tel,
-  }) {
-    final vpnOn = Platform.isAndroid ? ctrl.androidVpnActive : (ov?.settings.tunEnabled ?? false);
-    return ListView(
-      padding: const EdgeInsets.only(bottom: 12),
-      children: [
-        // Mobile Hero Status + Tactile Connect Button
-        BentoCard(
-          palette: p,
-          gradient: RadialGradient(
-            center: const Alignment(0.8, -0.4),
-            radius: 1.1,
-            colors: [p.accent.withValues(alpha: p.isLight ? 0.14 : 0.24), p.surface],
-          ),
-          child: Row(
-            children: [
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      isRunning || vpnOn
-                          ? (isZh ? '已连接 · ${ov?.settings.routingMode.toUpperCase() ?? 'RULE'}' : 'CONNECTED · ${ov?.settings.routingMode.toUpperCase() ?? 'RULE'}')
-                          : (isZh ? '待机 · 点击启动代理' : 'STANDBY · TAP TO START'),
-                      style: TextStyle(fontSize: 11.5, fontWeight: FontWeight.w700, color: isRunning || vpnOn ? p.good : p.muted),
-                    ),
-                    const SizedBox(height: 6),
-                    Text(
-                      exitInfo?.ip ?? (activeProfile?.name ?? (isZh ? '未选择配置' : 'No Active Profile')),
-                      style: TextStyle(fontSize: 19, fontWeight: FontWeight.w800, color: p.text),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                    const SizedBox(height: 4),
-                    Text(
-                      '${exitInfo?.org ?? (isZh ? '进程内 Rust FFI 核心' : 'In-Process Rust FFI Core')} · ${formatUptime(ov?.engine.uptimeSecs ?? 0)}',
-                      style: TextStyle(fontSize: 11.5, color: p.muted),
-                      overflow: TextOverflow.ellipsis,
-                    ),
-                  ],
-                ),
-              ),
-              const SizedBox(width: 10),
-              GestureDetector(
-                onTap: ctrl.busy
-                    ? null
-                    : () {
-                        if (Platform.isAndroid) {
-                          ctrl.toggleAndroidVpn(!vpnOn);
-                        } else {
-                          ctrl.runAction(() => isRunning ? ctrl.client.stopEngine() : ctrl.client.startEngine());
-                        }
-                      },
-                child: Container(
-                  width: 56,
-                  height: 56,
-                  decoration: BoxDecoration(
-                    borderRadius: BorderRadius.circular(18),
-                    gradient: LinearGradient(colors: [p.accent, const Color(0xFF6366F1)]),
-                  ),
-                  child: Icon(
-                    (isRunning || vpnOn) ? Icons.pause_rounded : Icons.play_arrow_rounded,
-                    color: Colors.white,
-                    size: 28,
-                  ),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        // 2-col Upload / Download Sparklines
-        SizedBox(
-          height: 132,
-          child: Row(
-            children: [
-              Expanded(
-                child: SparklineStatCard(
-                  palette: p,
-                  icon: Icons.arrow_upward_rounded,
-                  label: isZh ? '上传' : 'Up',
-                  peakLabel: '${peakUp.num} ${peakUp.unit}',
-                  valueNum: up.num,
-                  valueUnit: up.unit,
-                  subtext: formatBytes(tel?.uploadTotalBytes ?? 0),
-                  points: upPts,
-                  lineColor: const Color(0xFF3B82F6),
-                ),
-              ),
-              const SizedBox(width: 8),
-              Expanded(
-                child: SparklineStatCard(
-                  palette: p,
-                  icon: Icons.arrow_downward_rounded,
-                  label: isZh ? '下载' : 'Down',
-                  peakLabel: '${peakDown.num} ${peakDown.unit}',
-                  valueNum: down.num,
-                  valueUnit: down.unit,
-                  subtext: formatBytes(tel?.downloadTotalBytes ?? 0),
-                  points: downPts,
-                  lineColor: const Color(0xFF38BDF8),
-                ),
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        // Outbound Mode Segmented Strip
-        BentoCard(
-          palette: p,
-          padding: const EdgeInsets.all(8),
-          child: Row(
-            children: [
-              for (final m in [
-                ('rule', isZh ? '规则' : 'Rule'),
-                ('global', isZh ? '全局' : 'Global'),
-                ('direct', isZh ? '直连' : 'Direct'),
-              ])
-                Expanded(
-                  child: GestureDetector(
-                    onTap: () => ctrl.runAction(() => ctrl.client.setRoutingMode(m.$1)),
-                    child: Container(
-                      padding: const EdgeInsets.symmetric(vertical: 9),
-                      margin: const EdgeInsets.symmetric(horizontal: 2),
-                      alignment: Alignment.center,
-                      decoration: BoxDecoration(
-                        color: (ov?.settings.routingMode ?? 'rule') == m.$1 ? p.accent : Colors.transparent,
-                        borderRadius: BorderRadius.circular(9),
-                      ),
-                      child: Text(
-                        m.$2,
-                        style: TextStyle(
-                          fontSize: 12.5,
-                          fontWeight: FontWeight.w700,
-                          color: (ov?.settings.routingMode ?? 'rule') == m.$1 ? Colors.white : p.muted,
-                        ),
-                      ),
-                    ),
-                  ),
-                ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        // Android VpnService / TUN Toggle Card
-        BentoCard(
-          palette: p,
-          padding: const EdgeInsets.symmetric(horizontal: 12, vertical: 8),
-          child: Row(
-            children: [
-              Icon(Icons.vpn_lock_rounded, size: 18, color: vpnOn ? p.good : p.accent),
-              const SizedBox(width: 10),
-              Expanded(
-                child: Column(
-                  crossAxisAlignment: CrossAxisAlignment.start,
-                  children: [
-                    Text(
-                      Platform.isAndroid ? (isZh ? 'Android VPN 隧道 (VpnService)' : 'Android VPN Tunnel') : (isZh ? '虚拟网卡 (TUN)' : 'TUN Mode'),
-                      style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: p.text),
-                    ),
-                    Text(
-                      vpnOn ? (isZh ? '全机流量保护已开启' : 'System-wide TUN active') : (isZh ? '点击授权并接管设备流量' : 'Tap to authorize & route device traffic'),
-                      style: TextStyle(fontSize: 11, color: p.muted),
-                    ),
-                  ],
-                ),
-              ),
-              Switch(
-                value: vpnOn,
-                activeTrackColor: p.accent,
-                onChanged: (v) {
-                  if (Platform.isAndroid) {
-                    ctrl.toggleAndroidVpn(v);
-                  } else if (v && !(ov?.tunAdminAvailable ?? false)) {
-                    _showTunElevateDialog(context);
-                  } else {
-                    ctrl.runAction(() => ctrl.client.setTun(v));
-                  }
-                },
-              ),
-            ],
-          ),
-        ),
-        const SizedBox(height: 10),
-        // Service Probes Preview Card (opens 13+ Synced Drawer)
-        InkWell(
-          borderRadius: BorderRadius.circular(14),
-          onTap: widget.onOpenProbeDrawer,
-          child: BentoCard(
-            palette: p,
-            child: Column(
-              crossAxisAlignment: CrossAxisAlignment.start,
-              children: [
-                Row(
-                  children: [
-                    Icon(Icons.monitor_heart_outlined, size: 15, color: p.accent),
-                    const SizedBox(width: 6),
-                    Text(isZh ? '服务状态 (${ov?.serviceProbesCatalog.length ?? 13} 项多端同步)' : 'Service Health (${ov?.serviceProbesCatalog.length ?? 13})',
-                        style: TextStyle(fontSize: 13, fontWeight: FontWeight.w700, color: p.text)),
-                    const Spacer(),
-                    Icon(Icons.chevron_right_rounded, size: 18, color: p.muted),
-                  ],
-                ),
-                const SizedBox(height: 8),
-                for (final item in cardProbes)
-                  Padding(
-                    padding: const EdgeInsets.only(bottom: 4),
-                    child: Row(
-                      children: [
-                        Container(
-                          width: 7,
-                          height: 7,
-                          decoration: BoxDecoration(
-                            shape: BoxShape.circle,
-                            color: resById[item.id] == null
-                                ? p.muted
-                                : (resById[item.id]!.ok ? p.good : p.danger),
-                          ),
-                        ),
-                        const SizedBox(width: 8),
-                        Expanded(child: Text(item.name, style: TextStyle(fontSize: 12, color: p.text))),
-                        Text(
-                          resById[item.id] == null
-                              ? (isZh ? '待检测' : 'Pending')
-                              : (resById[item.id]!.ok ? '${resById[item.id]!.latencyMs ?? 0} ms' : (isZh ? '失败' : 'Fail')),
-                          style: TextStyle(fontSize: 11.5, color: p.muted),
-                        ),
-                      ],
-                    ),
-                  ),
-              ],
-            ),
-          ),
-        ),
-        const SizedBox(height: 10),
-        // 2D / 3D Live Solar GeoFlowMap Card
-        SizedBox(
-          height: 220,
-          child: BentoCard(
-            palette: p,
-            child: GeoFlowMapWidget(
-              palette: p,
-              nodes: tel?.geoNodes ?? const [],
-              arcs: tel?.geoArcs ?? const [],
-              isZh: isZh,
-            ),
-          ),
-        ),
-      ],
-    );
-  }
 }
