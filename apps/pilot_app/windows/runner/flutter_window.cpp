@@ -3,6 +3,7 @@
 #include <commctrl.h>
 #include <dwmapi.h>
 #include <flutter/standard_method_codec.h>
+#include <wincred.h>
 #include <windowsx.h>
 
 #include <optional>
@@ -20,6 +21,8 @@ constexpr UINT kTrayMenuModeDirect = 2005;
 constexpr UINT kTrayMenuHide = 2006;
 constexpr UINT kTrayMenuQuit = 2007;
 constexpr UINT_PTR kResizeSubclassId = 7331;
+constexpr int kHotkeyToggleProxy = 9101;
+constexpr int kHotkeyCycleMode = 9102;
 
 int ResizeBorderPx(HWND hwnd) {
   UINT dpi = GetDpiForWindow(hwnd);
@@ -347,10 +350,49 @@ bool FlutterWindow::OnCreate() {
           DwmSetWindowAttribute(self_hwnd, DWMWA_USE_IMMERSIVE_DARK_MODE, &d,
                                 sizeof(d));
           result->Success(flutter::EncodableValue(dark_frame_));
+        } else if (name == "hideToTray") {
+          ShowWindow(self_hwnd, SW_HIDE);
+          result->Success(flutter::EncodableValue(true));
+        } else if (name == "setGlobalHotkeys") {
+          bool en = get_bool("enabled", true);
+          UnregisterHotKey(self_hwnd, kHotkeyToggleProxy);
+          UnregisterHotKey(self_hwnd, kHotkeyCycleMode);
+          bool ok = true;
+          if (en) {
+            bool r1 = RegisterHotKey(self_hwnd, kHotkeyToggleProxy,
+                                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P') == TRUE;
+            bool r2 = RegisterHotKey(self_hwnd, kHotkeyCycleMode,
+                                     MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M') == TRUE;
+            ok = r1 && r2;
+          }
+          result->Success(flutter::EncodableValue(ok));
+        } else if (name == "verifyOsUser") {
+          // Windows Hello / OS Credential UI prompt for 010-CMD Level 2 audited writes.
+          CREDUI_INFOW info = {};
+          info.cbSize = sizeof(info);
+          info.hwndParent = self_hwnd;
+          info.pszCaptionText = L"FTL Nav Fleet Commander (Level 2)";
+          info.pszMessageText =
+              L"Verify Windows Hello / OS credentials to commit this audited fleet operation.";
+          ULONG auth_pkg = 0;
+          LPVOID out_buf = nullptr;
+          ULONG out_size = 0;
+          BOOL save = FALSE;
+          DWORD err = CredUIPromptForWindowsCredentialsW(
+              &info, 0, &auth_pkg, nullptr, 0, &out_buf, &out_size, &save,
+              CREDUIWIN_GENERIC);
+          if (out_buf) {
+            SecureZeroMemory(out_buf, out_size);
+            CoTaskMemFree(out_buf);
+          }
+          result->Success(flutter::EncodableValue(err == ERROR_SUCCESS));
         } else {
           result->NotImplemented();
         }
       });
+
+  RegisterHotKey(hwnd, kHotkeyToggleProxy, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'P');
+  RegisterHotKey(hwnd, kHotkeyCycleMode, MOD_CONTROL | MOD_ALT | MOD_NOREPEAT, 'M');
 
   flutter_view_hwnd_ = flutter_controller_->view()->GetNativeWindow();
   SetChildContent(flutter_view_hwnd_);
@@ -369,6 +411,8 @@ bool FlutterWindow::OnCreate() {
 }
 
 void FlutterWindow::OnDestroy() {
+  UnregisterHotKey(GetHandle(), kHotkeyToggleProxy);
+  UnregisterHotKey(GetHandle(), kHotkeyCycleMode);
   KillTimer(GetHandle(), kShutdownTimerId);
   if (flutter_view_hwnd_) {
     RemoveWindowSubclass(flutter_view_hwnd_, ChildResizeSubclassProc,
@@ -397,6 +441,17 @@ FlutterWindow::MessageHandler(HWND hwnd, UINT const message,
                               LPARAM const lparam) noexcept {
   if (message == kWmPilotWake) {
     RestoreAndFocus();
+    return 0;
+  }
+
+  if (message == WM_HOTKEY) {
+    if (win_channel_) {
+      if (wparam == kHotkeyToggleProxy) {
+        win_channel_->InvokeMethod("hotkeyToggleProxy", nullptr);
+      } else if (wparam == kHotkeyCycleMode) {
+        win_channel_->InvokeMethod("hotkeyCycleMode", nullptr);
+      }
+    }
     return 0;
   }
 

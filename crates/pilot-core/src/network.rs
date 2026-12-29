@@ -736,6 +736,120 @@ pub fn set_auto_start_enabled(enabled: bool) -> Result<bool> {
     }
 }
 
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeakCheckItem {
+    pub id: String,
+    pub title: String,
+    pub status: String, // "pass" | "warn" | "info"
+    pub detail: String,
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LeakCheckReport {
+    pub checked_at: i64,
+    pub overall_status: String,
+    pub direct_ip: Option<String>,
+    pub proxy_ip: Option<String>,
+    pub checks: Vec<LeakCheckItem>,
+}
+
+/// Runs a local connection safety self-check (`009-I`): compares direct vs proxy exit IP,
+/// checks TUN DNS hijack posture, checks IPv6 exposure, and reports Kill Switch readiness.
+pub async fn run_leak_self_check(
+    proxy_port: Option<u16>,
+    tun_enabled: bool,
+    ipv6_enabled: bool,
+    kill_switch: bool,
+) -> LeakCheckReport {
+    let checked_at = now_unix();
+    let direct = probe_exit_ip(None, "direct").await;
+    let proxy = if proxy_port.is_some() {
+        Some(probe_exit_ip(proxy_port, "proxy").await)
+    } else {
+        None
+    };
+
+    let mut checks = Vec::new();
+    let mut has_warn = false;
+
+    match (&direct.ip, proxy.as_ref().and_then(|p| p.ip.as_ref())) {
+        (Some(dip), Some(pip)) if dip != pip => {
+            checks.push(LeakCheckItem {
+                id: "exit_masking".into(),
+                title: "Exit IP Masking".into(),
+                status: "pass".into(),
+                detail: format!("Proxy exit ({pip}) differs from direct ISP IP ({dip})"),
+            });
+        }
+        (Some(dip), Some(pip)) => {
+            has_warn = true;
+            checks.push(LeakCheckItem {
+                id: "exit_masking".into(),
+                title: "Exit IP Masking".into(),
+                status: "warn".into(),
+                detail: format!("Proxy exit matches direct IP ({dip} == {pip}) — check routing mode or active node"),
+            });
+        }
+        (_, None) => {
+            checks.push(LeakCheckItem {
+                id: "exit_masking".into(),
+                title: "Exit IP Masking".into(),
+                status: "info".into(),
+                detail: "Proxy core is stopped; start core to verify masked proxy egress".into(),
+            });
+        }
+        (None, Some(pip)) => {
+            checks.push(LeakCheckItem {
+                id: "exit_masking".into(),
+                title: "Exit IP Masking".into(),
+                status: "pass".into(),
+                detail: format!("Proxy egress active via {pip} (direct probe unavailable)"),
+            });
+        }
+    }
+
+    checks.push(LeakCheckItem {
+        id: "dns_posture".into(),
+        title: "DNS Leak Posture".into(),
+        status: if tun_enabled { "pass" } else { "info" }.into(),
+        detail: if tun_enabled {
+            "TUN dns-hijack (any:53) + fake-ip active — system DNS queries stay inside tunnel".into()
+        } else {
+            "System proxy mode: HTTP/SOCKS5 apps resolve remotely; enable TUN for full UDP/DNS capture".into()
+        },
+    });
+
+    checks.push(LeakCheckItem {
+        id: "ipv6_posture".into(),
+        title: "IPv6 Routing Posture".into(),
+        status: if !tun_enabled || ipv6_enabled { "pass" } else { "info" }.into(),
+        detail: if ipv6_enabled {
+            "IPv6 tunnel routing (::/0) enabled".into()
+        } else {
+            "IPv4 tunnel active; enable IPv6 routing in Settings if your ISP assigns public IPv6".into()
+        },
+    });
+
+    checks.push(LeakCheckItem {
+        id: "kill_switch".into(),
+        title: "TUN Kill Switch".into(),
+        status: if kill_switch { "pass" } else { "info" }.into(),
+        detail: if kill_switch {
+            "Kill Switch armed: unexpected engine exit triggers immediate alert & fail-closed lock".into()
+        } else {
+            "Kill Switch is off (optional safety toggle available in Settings)".into()
+        },
+    });
+
+    LeakCheckReport {
+        checked_at,
+        overall_status: if has_warn { "warn" } else { "pass" }.into(),
+        direct_ip: direct.ip,
+        proxy_ip: proxy.and_then(|p| p.ip),
+        checks,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

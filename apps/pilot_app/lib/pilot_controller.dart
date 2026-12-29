@@ -27,13 +27,39 @@ class PilotController extends ChangeNotifier {
   String? errorMessage;
   String? infoMessage;
 
-  // 010-CMD Fleet Commander Level 1 (fleet.observe read-only) state
+  // 010-CMD Fleet Commander Level 1 & Level 2 state
   Map<String, dynamic>? fleetSnapshot;
   Map<String, dynamic>? fleetExplainResult;
   bool fleetLoading = false;
   bool fleetExplaining = false;
   String? fleetError;
   String? selectedFleetProfileId;
+
+  // 009-I Daily-Driver & 009-PKG Updater state
+  bool privacyMask = false;
+  Map<String, dynamic>? ledgerSummary;
+  String ledgerWindow = 'today';
+  Map<String, dynamic>? leakReport;
+  bool leakChecking = false;
+  Map<String, dynamic>? updateCheck;
+  bool checkingUpdate = false;
+  Map<String, dynamic>? localRuleExplain;
+
+  String maskText(String value, {String kind = 'ip'}) {
+    if (!privacyMask) return value;
+    if (value.isEmpty || value == '—') return value;
+    if (kind == 'ip') return '•••.•••.•••.•••';
+    if (kind == 'host') {
+      final dot = value.lastIndexOf('.');
+      return dot > 0 ? '••••••${value.substring(dot)}' : '••••••••';
+    }
+    return '••••••••';
+  }
+
+  void togglePrivacyMask() {
+    privacyMask = !privacyMask;
+    notifyListeners();
+  }
 
   PilotController({PilotFfiClient? client}) : client = client ?? PilotFfiClient();
 
@@ -259,6 +285,54 @@ class PilotController extends ChangeNotifier {
       fleetError = e.toString().replaceFirst('Exception: ', '');
     } finally {
       fleetExplaining = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshLedger({String? window}) async {
+    if (!client.isStarted) return;
+    if (window != null) ledgerWindow = window;
+    try {
+      ledgerSummary = await client.queryLedger(ledgerWindow);
+      notifyListeners();
+    } catch (_) {}
+  }
+
+  Future<void> runLeakSelfCheck() async {
+    if (!client.isStarted) return;
+    leakChecking = true;
+    notifyListeners();
+    try {
+      leakReport = await client.runLeakCheck();
+    } catch (e) {
+      errorMessage = e.toString().replaceFirst('Exception: ', '');
+    } finally {
+      leakChecking = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> runUpdateCheck() async {
+    if (!client.isStarted) return;
+    checkingUpdate = true;
+    notifyListeners();
+    try {
+      updateCheck = await client.checkForUpdates();
+    } catch (e) {
+      errorMessage = e.toString().replaceFirst('Exception: ', '');
+    } finally {
+      checkingUpdate = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> explainLocalTarget(String target) async {
+    if (!client.isStarted || target.trim().isEmpty) return;
+    try {
+      localRuleExplain = await client.explainLocalRule(target.trim());
+      notifyListeners();
+    } catch (e) {
+      errorMessage = e.toString().replaceFirst('Exception: ', '');
       notifyListeners();
     }
   }

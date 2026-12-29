@@ -312,10 +312,13 @@ class _DashboardPageState extends State<DashboardPage> {
                             const SizedBox(width: 10),
                             Expanded(
                               child: Text(
-                                exitInfo?.ip ??
-                                    (isRunning
-                                        ? '127.0.0.1:${ov?.engine.mixedPort ?? 17890}'
-                                        : (isZh ? '已停止' : 'Stopped')),
+                                ctrl.maskText(
+                                  exitInfo?.ip ??
+                                      (isRunning
+                                          ? '127.0.0.1:${ov?.engine.mixedPort ?? 17890}'
+                                          : (isZh ? '已停止' : 'Stopped')),
+                                  kind: 'ip',
+                                ),
                                 style: TextStyle(
                                   fontSize: 22,
                                   fontWeight: FontWeight.w800,
@@ -336,7 +339,7 @@ class _DashboardPageState extends State<DashboardPage> {
                               child: _metaBlock(
                                 p,
                                 isZh ? '组织 / 节点' : 'Org / Outpost',
-                                exitInfo?.org ?? (activeProfile?.name ?? '—'),
+                                ctrl.maskText(exitInfo?.org ?? (activeProfile?.name ?? '—'), kind: 'text'),
                               ),
                             ),
                           ],
@@ -562,7 +565,7 @@ class _DashboardPageState extends State<DashboardPage> {
                   ),
                   const SizedBox(height: 6),
                   Text(
-                    ov?.lanIp ?? '127.0.0.1',
+                    ctrl.maskText(ov?.lanIp ?? '127.0.0.1', kind: 'ip'),
                     overflow: TextOverflow.ellipsis,
                     style: TextStyle(
                       fontSize: 18,

@@ -239,6 +239,13 @@ class PilotSettings {
   final String androidPerAppMode;
   final List<String> androidPerAppPackages;
   final bool androidIpv6Enabled;
+  final List<String> customRuleOverrides;
+  final bool startMinimized;
+  final bool privacyMask;
+  final bool tunKillSwitch;
+  final bool globalHotkeysEnabled;
+  final String? updateChannelUrl;
+  final int pilotPrefsRevision;
   final Map<String, dynamic> raw;
 
   const PilotSettings({
@@ -263,6 +270,13 @@ class PilotSettings {
     this.androidPerAppMode = 'all',
     this.androidPerAppPackages = const [],
     this.androidIpv6Enabled = false,
+    this.customRuleOverrides = const [],
+    this.startMinimized = false,
+    this.privacyMask = false,
+    this.tunKillSwitch = false,
+    this.globalHotkeysEnabled = true,
+    this.updateChannelUrl,
+    this.pilotPrefsRevision = 0,
     required this.raw,
   });
 
@@ -289,6 +303,14 @@ class PilotSettings {
         androidPerAppPackages:
             ((j['android_per_app_packages'] as List?) ?? const []).map((e) => e.toString()).toList(),
         androidIpv6Enabled: (j['android_ipv6_enabled'] ?? false) as bool,
+        customRuleOverrides:
+            ((j['custom_rule_overrides'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        startMinimized: (j['start_minimized'] ?? false) as bool,
+        privacyMask: (j['privacy_mask'] ?? false) as bool,
+        tunKillSwitch: (j['tun_kill_switch'] ?? false) as bool,
+        globalHotkeysEnabled: (j['global_hotkeys_enabled'] ?? true) as bool,
+        updateChannelUrl: j['update_channel_url'] as String?,
+        pilotPrefsRevision: (j['pilot_prefs_revision'] ?? 0) as int,
         raw: Map<String, dynamic>.from(j),
       );
 
@@ -313,6 +335,13 @@ class PilotSettings {
     String? androidPerAppMode,
     List<String>? androidPerAppPackages,
     bool? androidIpv6Enabled,
+    List<String>? customRuleOverrides,
+    bool? startMinimized,
+    bool? privacyMask,
+    bool? tunKillSwitch,
+    bool? globalHotkeysEnabled,
+    String? updateChannelUrl,
+    bool clearUpdateUrl = false,
   }) {
     final m = Map<String, dynamic>.from(raw);
     m['mixed_port'] = mixedPort ?? this.mixedPort;
@@ -332,6 +361,12 @@ class PilotSettings {
     m['android_per_app_mode'] = androidPerAppMode ?? this.androidPerAppMode;
     m['android_per_app_packages'] = androidPerAppPackages ?? this.androidPerAppPackages;
     m['android_ipv6_enabled'] = androidIpv6Enabled ?? this.androidIpv6Enabled;
+    m['custom_rule_overrides'] = customRuleOverrides ?? this.customRuleOverrides;
+    m['start_minimized'] = startMinimized ?? this.startMinimized;
+    m['privacy_mask'] = privacyMask ?? this.privacyMask;
+    m['tun_kill_switch'] = tunKillSwitch ?? this.tunKillSwitch;
+    m['global_hotkeys_enabled'] = globalHotkeysEnabled ?? this.globalHotkeysEnabled;
+    m['update_channel_url'] = clearUpdateUrl ? null : (updateChannelUrl ?? this.updateChannelUrl);
     return m;
   }
 }
@@ -352,6 +387,8 @@ class ProfileEntry {
   final String? hubFingerprint;
   final bool fleetObserveAuthorized;
   final int? fleetObserveExpiresAt;
+  final bool fleetOperateAuthorized;
+  final int? fleetOperateExpiresAt;
 
   const ProfileEntry({
     required this.id,
@@ -369,6 +406,8 @@ class ProfileEntry {
     this.hubFingerprint,
     this.fleetObserveAuthorized = false,
     this.fleetObserveExpiresAt,
+    this.fleetOperateAuthorized = false,
+    this.fleetOperateExpiresAt,
   });
 
   factory ProfileEntry.fromJson(Map<String, dynamic> j) {
@@ -389,6 +428,8 @@ class ProfileEntry {
       hubFingerprint: hub?['hub_key_fingerprint'] as String?,
       fleetObserveAuthorized: (hub?['fleet_observe_authorized'] ?? false) as bool,
       fleetObserveExpiresAt: hub?['fleet_observe_expires_at'] as int?,
+      fleetOperateAuthorized: (hub?['fleet_operate_authorized'] ?? false) as bool,
+      fleetOperateExpiresAt: hub?['fleet_operate_expires_at'] as int?,
     );
   }
 }

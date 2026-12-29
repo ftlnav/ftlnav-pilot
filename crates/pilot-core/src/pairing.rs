@@ -14,14 +14,15 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ftlnav_spec::native_pairing::{
     BeginFrame, CONFIG_PATH, ChallengeFrame, ConfigFetchResponse, DeviceRef, ErrorFrame,
-    FLEET_EXPLAIN_PATH, FLEET_SNAPSHOT_PATH, FinishFrame, FleetObserveSnapshotRequest,
+    FLEET_EXPLAIN_PATH, FLEET_OPERATE_COMMIT_PATH, FLEET_OPERATE_PLAN_PATH, FLEET_SNAPSHOT_PATH,
+    FinishFrame, FleetObserveSnapshotRequest, FleetOperateCommitRequest, FleetOperatePlanRequest,
     FleetRoutingExplainRequest, HubRef, InvitationFrame, NATIVE_PAIRING_VERSION,
-    NativePairingErrorCode, PAIR_BEGIN_PATH, PAIR_FINISH_PATH, PairedFrame, REPORT_PATH,
-    ReadConfigFrame, ReportFrame, ReportOutcome, RevisionFrame, SESSION_PATH, ScopeEntry,
-    ServiceProbeEntry, ServiceProbesSyncRequest, SessionFrame, SessionRequestFrame,
-    decode_invitation_carrier, generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8,
-    random_hex32, scope_sha256, sha256_hex, sign_frame, validate_canonical_origin, validate_hex32,
-    verify_frame,
+    NativePairingErrorCode, PAIR_BEGIN_PATH, PAIR_FINISH_PATH, PILOT_PREFS_PATH, PairedFrame,
+    PilotPrefsSyncRequest, PilotSyncedPrefs, REPORT_PATH, ReadConfigFrame, ReportFrame,
+    ReportOutcome, RevisionFrame, SESSION_PATH, ScopeEntry, ServiceProbeEntry,
+    ServiceProbesSyncRequest, SessionFrame, SessionRequestFrame, decode_invitation_carrier,
+    generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8, random_hex32, scope_sha256,
+    sha256_hex, sign_frame, validate_canonical_origin, validate_hex32, verify_frame,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -106,6 +107,10 @@ pub struct PairedHubRecord {
     #[serde(default)]
     pub fleet_observe_expires_at: Option<i64>,
     #[serde(default)]
+    pub fleet_operate_authorized: bool,
+    #[serde(default)]
+    pub fleet_operate_expires_at: Option<i64>,
+    #[serde(default)]
     pub net_opts: PairingNetworkOptions,
 }
 
@@ -125,6 +130,10 @@ pub struct VerifiedConfigBundle {
     pub fleet_observe_authorized: bool,
     #[serde(default)]
     pub fleet_observe_expires_at: Option<i64>,
+    #[serde(default)]
+    pub fleet_operate_authorized: bool,
+    #[serde(default)]
+    pub fleet_operate_expires_at: Option<i64>,
 }
 
 pub fn now_unix() -> i64 {
@@ -404,6 +413,8 @@ pub async fn finish_pairing(
         subscription_id: None,
         fleet_observe_authorized: false,
         fleet_observe_expires_at: None,
+        fleet_operate_authorized: false,
+        fleet_operate_expires_at: None,
         net_opts: pending.net_opts.clone(),
     })
 }
@@ -539,6 +550,8 @@ pub async fn sync_paired_hub(
             service_probes_revision: payload.service_probes_revision,
             fleet_observe_authorized: payload.fleet_observe_authorized,
             fleet_observe_expires_at: payload.fleet_observe_expires_at,
+            fleet_operate_authorized: payload.fleet_operate_authorized,
+            fleet_operate_expires_at: payload.fleet_operate_expires_at,
         },
         session,
     ))
@@ -670,6 +683,128 @@ pub async fn fetch_fleet_routing_explain(
     resp.json::<serde_json::Value>()
         .await
         .context("decode fleet_routing_explain JSON")
+}
+
+/// Creates a two-phase audited plan under Fleet Commander Level 2 (`fleet.operate`, `010-CMD`).
+pub async fn fleet_operate_plan(
+    store: &PrivateStore,
+    record: &PairedHubRecord,
+    action: &str,
+    resource_id: Option<String>,
+    payload: serde_json::Value,
+) -> Result<serde_json::Value> {
+    let (kp, client, session) = acquire_device_session(store, record).await?;
+    let mut req = FleetOperatePlanRequest {
+        version: NATIVE_PAIRING_VERSION,
+        frame_type: "fleet_operate_plan".to_string(),
+        hub_id: record.hub_id,
+        device_id: record.device_id,
+        session_id: session.session_id,
+        issued_at: now_unix(),
+        nonce: random_hex32().map_err(|e| anyhow!("nonce: {e}"))?,
+        action: action.trim().to_string(),
+        resource_id,
+        payload,
+        signature: String::new(),
+    };
+    req.signature = sign_frame(&req, &kp).map_err(|e| anyhow!("sign fleet_operate_plan: {e}"))?;
+    let url = format!("{}{FLEET_OPERATE_PLAN_PATH}", record.hub_origin);
+    let resp = client
+        .post(&url)
+        .json(&req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        bail!("Fleet operate plan rejected: {}", decode_wire_error(resp).await);
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .context("decode fleet_operate_plan JSON")
+}
+
+/// Commits an audited Level 2 plan after explicit user / OS verification (`010-CMD`).
+pub async fn fleet_operate_commit(
+    store: &PrivateStore,
+    record: &PairedHubRecord,
+    plan_id: &str,
+    confirm_high_risk: bool,
+    biometric_attested: bool,
+) -> Result<serde_json::Value> {
+    let (kp, client, session) = acquire_device_session(store, record).await?;
+    let mut req = FleetOperateCommitRequest {
+        version: NATIVE_PAIRING_VERSION,
+        frame_type: "fleet_operate_commit".to_string(),
+        hub_id: record.hub_id,
+        device_id: record.device_id,
+        session_id: session.session_id,
+        issued_at: now_unix(),
+        nonce: random_hex32().map_err(|e| anyhow!("nonce: {e}"))?,
+        plan_id: plan_id.trim().to_string(),
+        confirm_high_risk,
+        biometric_attested,
+        signature: String::new(),
+    };
+    req.signature =
+        sign_frame(&req, &kp).map_err(|e| anyhow!("sign fleet_operate_commit: {e}"))?;
+    let url = format!("{}{FLEET_OPERATE_COMMIT_PATH}", record.hub_origin);
+    let resp = client
+        .post(&url)
+        .json(&req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        bail!("Fleet operate commit rejected: {}", decode_wire_error(resp).await);
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .context("decode fleet_operate_commit JSON")
+}
+
+/// Pulls or pushes multi-device Pilot synced preferences (layout, skin, custom rule overrides)
+/// with the paired Hub (`POST /native/v1/pilot-prefs`, `009-I`).
+pub async fn sync_pilot_prefs_with_hub(
+    store: &PrivateStore,
+    record: &PairedHubRecord,
+    op: &str,
+    prefs: Option<PilotSyncedPrefs>,
+) -> Result<(PilotSyncedPrefs, u64)> {
+    let (kp, client, session) = acquire_device_session(store, record).await?;
+    let mut req = PilotPrefsSyncRequest {
+        version: NATIVE_PAIRING_VERSION,
+        frame_type: "pilot_prefs_sync".to_string(),
+        hub_id: record.hub_id,
+        device_id: record.device_id,
+        session_id: session.session_id,
+        issued_at: now_unix(),
+        nonce: random_hex32().map_err(|e| anyhow!("nonce: {e}"))?,
+        op: op.to_string(),
+        prefs,
+        signature: String::new(),
+    };
+    req.signature = sign_frame(&req, &kp).map_err(|e| anyhow!("sign pilot_prefs_sync: {e}"))?;
+    let url = format!("{}{PILOT_PREFS_PATH}", record.hub_origin);
+    let resp = client
+        .post(&url)
+        .json(&req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        bail!("Pilot prefs sync rejected: {}", decode_wire_error(resp).await);
+    }
+    let ack: serde_json::Value = resp.json().await.context("decode pilot_prefs_ack")?;
+    let synced: PilotSyncedPrefs = ack
+        .get("pilot_prefs")
+        .cloned()
+        .and_then(|v| serde_json::from_value(v).ok())
+        .unwrap_or_default();
+    let rev = ack
+        .get("pilot_prefs_revision")
+        .and_then(serde_json::Value::as_u64)
+        .unwrap_or(0);
+    Ok((synced, rev))
 }
 
 /// Pushes an edited Service Probe catalog from a paired Pilot device back to the authoritative Hub

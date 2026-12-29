@@ -395,4 +395,74 @@ class PilotFfiClient {
     });
     return Map<String, dynamic>.from(data as Map);
   }
+
+  Future<Map<String, dynamic>> fleetOperatePlan({
+    String? profileId,
+    required String action,
+    String? resourceId,
+    Map<String, dynamic>? payload,
+  }) async {
+    final data = await _call('fleet_operate_plan', {
+      'profile_id': profileId,
+      'action': action,
+      'resource_id': resourceId,
+      'payload': payload ?? const <String, dynamic>{},
+    });
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<Map<String, dynamic>> fleetOperateCommit({
+    String? profileId,
+    required String planId,
+    bool confirmHighRisk = true,
+    bool biometricAttested = false,
+  }) async {
+    final data = await _call('fleet_operate_commit', {
+      'profile_id': profileId,
+      'plan_id': planId,
+      'confirm_high_risk': confirmHighRisk,
+      'biometric_attested': biometricAttested,
+    });
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<List<String>> addRuleOverride(String rule) async {
+    final data = await _call('add_rule_override', {'rule': rule}) as List<dynamic>;
+    return data.map((e) => e.toString()).toList();
+  }
+
+  Future<List<String>> removeRuleOverride(String rule) async {
+    final data = await _call('remove_rule_override', {'rule': rule}) as List<dynamic>;
+    return data.map((e) => e.toString()).toList();
+  }
+
+  Future<Map<String, dynamic>> explainLocalRule(String target) async {
+    final data = await _call('explain_local_rule', {'target': target});
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<Map<String, dynamic>> queryLedger(String window) async {
+    final data = await _call('query_ledger', {'window': window});
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<void> clearLedger() async => _call('clear_ledger');
+
+  Future<Map<String, dynamic>> runLeakCheck() async {
+    final data = await _call('run_leak_check');
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<Map<String, dynamic>> checkForUpdates() async {
+    final data = await _call('check_for_updates');
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<Map<String, dynamic>> syncPilotPrefs(String direction, {String? profileId}) async {
+    final data = await _call('sync_pilot_prefs', {
+      'direction': direction,
+      'profile_id': profileId,
+    });
+    return Map<String, dynamic>.from(data as Map);
+  }
 }

@@ -37,7 +37,9 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
   bool _maximized = false;
   bool? _lastSyncedCloseToTray;
   bool? _lastSyncedDarkFrame;
+  bool? _lastSyncedHotkeys;
   bool _boundsRestored = false;
+  bool _startMinApplied = false;
   static const _winChannel = MethodChannel('ftlnav.pilot/window');
 
   @override
@@ -83,6 +85,19 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
           await _winInvoke('confirmShutdown');
           break;
       }
+    } else if (call.method == 'hotkeyToggleProxy') {
+      final enabled = _ctrl.overview?.systemProxy.enabledByPilot ?? false;
+      unawaited(_ctrl.runAction(
+        () => _ctrl.client.setSystemProxy(!enabled),
+        okNote: _ctrl.isZh ? (enabled ? '全局快捷键：已关闭系统代理' : '全局快捷键：已开启系统代理') : 'Hotkey: toggled system proxy',
+      ));
+    } else if (call.method == 'hotkeyCycleMode') {
+      final cur = _ctrl.overview?.settings.routingMode ?? 'rule';
+      final next = cur == 'rule' ? 'global' : (cur == 'global' ? 'direct' : 'rule');
+      unawaited(_ctrl.runAction(
+        () => _ctrl.client.setRoutingMode(next),
+        okNote: _ctrl.isZh ? '全局快捷键：切换至 ${next.toUpperCase()} 模式' : 'Hotkey: mode -> $next',
+      ));
     } else if (call.method == 'onWindowState') {
       final map = call.arguments as Map?;
       final max = map?['maximized'] == true;
@@ -112,6 +127,16 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
         if (s.closeToTray != _lastSyncedCloseToTray) {
           _lastSyncedCloseToTray = s.closeToTray;
           unawaited(_winChannel.invokeMethod('setCloseToTray', {'enabled': s.closeToTray}).catchError((_) {}));
+        }
+        if (s.globalHotkeysEnabled != _lastSyncedHotkeys) {
+          _lastSyncedHotkeys = s.globalHotkeysEnabled;
+          unawaited(_winChannel.invokeMethod('setGlobalHotkeys', {'enabled': s.globalHotkeysEnabled}).catchError((_) {}));
+        }
+        if (!_startMinApplied) {
+          _startMinApplied = true;
+          if (s.startMinimized) {
+            unawaited(_winChannel.invokeMethod('hideToTray').catchError((_) {}));
+          }
         }
         if (!_boundsRestored) {
           _boundsRestored = true;
@@ -432,6 +457,7 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
         const SingleActivator(LogicalKeyboardKey.digit6, control: true): () => setState(() => _tabIndex = 5),
         const SingleActivator(LogicalKeyboardKey.digit7, control: true): () => setState(() => _tabIndex = 6),
         const SingleActivator(LogicalKeyboardKey.keyR, control: true): () => _ctrl.refreshAll(),
+        const SingleActivator(LogicalKeyboardKey.keyH, control: true, shift: true): () => _ctrl.togglePrivacyMask(),
         const SingleActivator(LogicalKeyboardKey.comma, control: true): () => setState(() => _tabIndex = 6),
         const SingleActivator(LogicalKeyboardKey.escape): () {
           if (_probeDrawerOpen) setState(() => _probeDrawerOpen = false);
@@ -479,6 +505,26 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
                       child: Text(
                         p.isHud ? 'FLIGHT HUD' : 'FFI · 1-PROC',
                         style: TextStyle(fontSize: 10, fontWeight: FontWeight.w700, color: p.accent),
+                      ),
+                    ),
+                    const SizedBox(width: 6),
+                    Tooltip(
+                      message: isZh ? '隐私打码演示模式 (Ctrl+Shift+H)' : 'Privacy Mask Mode (Ctrl+Shift+H)',
+                      child: InkWell(
+                        borderRadius: BorderRadius.circular(6),
+                        onTap: _ctrl.togglePrivacyMask,
+                        child: Container(
+                          padding: const EdgeInsets.symmetric(horizontal: 6, vertical: 3),
+                          decoration: BoxDecoration(
+                            color: _ctrl.privacyMask ? p.warn.withValues(alpha: 0.2) : Colors.transparent,
+                            borderRadius: BorderRadius.circular(6),
+                          ),
+                          child: Icon(
+                            _ctrl.privacyMask ? Icons.visibility_off_rounded : Icons.visibility_outlined,
+                            size: 15,
+                            color: _ctrl.privacyMask ? p.warn : p.muted,
+                          ),
+                        ),
                       ),
                     ),
                     // Draggable titlebar spacer

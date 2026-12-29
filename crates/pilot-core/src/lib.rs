@@ -3,6 +3,7 @@
 pub mod engine;
 pub mod ffi;
 pub mod geoip;
+pub mod ledger;
 pub mod network;
 pub mod pairing;
 #[cfg(feature = "preview-server")]
@@ -11,10 +12,13 @@ pub mod profiles;
 pub mod storage;
 pub mod system_proxy;
 pub mod telemetry;
+pub mod updater;
 
 use anyhow::{Context, Result, anyhow, bail, ensure};
 use engine::{EngineState, EngineStatus, MihomoEngine, ProxyNodeInfo};
-use ftlnav_spec::native_pairing::{ReportOutcome, ServiceProbeEntry, validate_service_probes};
+use ftlnav_spec::native_pairing::{
+    PilotSyncedPrefs, ReportOutcome, ServiceProbeEntry, validate_service_probes,
+};
 use network::{ExitIpInfo, MemorySplit, ServiceProbeResult, ServiceProbeTarget};
 use pairing::{PairingNetworkOptions, PendingPairing, now_unix};
 use profiles::{ProfileEntry, ProfileKind};
@@ -96,6 +100,20 @@ pub struct PilotSettings {
     pub android_per_app_packages: Vec<String>,
     #[serde(default)]
     pub android_ipv6_enabled: bool,
+    #[serde(default)]
+    pub custom_rule_overrides: Vec<String>,
+    #[serde(default)]
+    pub start_minimized: bool,
+    #[serde(default)]
+    pub privacy_mask: bool,
+    #[serde(default)]
+    pub tun_kill_switch: bool,
+    #[serde(default = "default_true")]
+    pub global_hotkeys_enabled: bool,
+    #[serde(default)]
+    pub update_channel_url: Option<String>,
+    #[serde(default)]
+    pub pilot_prefs_revision: u64,
 }
 
 impl Default for PilotSettings {
@@ -126,6 +144,13 @@ impl Default for PilotSettings {
             android_per_app_mode: "all".into(),
             android_per_app_packages: Vec::new(),
             android_ipv6_enabled: false,
+            custom_rule_overrides: Vec::new(),
+            start_minimized: false,
+            privacy_mask: false,
+            tun_kill_switch: false,
+            global_hotkeys_enabled: true,
+            update_channel_url: None,
+            pilot_prefs_revision: 0,
         }
     }
 }
@@ -196,9 +221,11 @@ struct CoreState {
     engine: MihomoEngine,
     system_proxy: SystemProxyGuard,
     telemetry: TelemetryCollector,
+    ledger: ledger::TrafficLedger,
     geo_resolver: geoip::GeoIpResolver,
     dns_stream_task: Option<tokio::task::JoinHandle<()>>,
     lan_ip: Option<String>,
+    last_lan_check_ts: i64,
     tun_admin_available: bool,
     last_core_memory_bytes: u64,
     exit_ip: Option<ExitIpInfo>,
@@ -261,6 +288,7 @@ impl PilotCore {
             ),
         );
 
+        let ledger = ledger::TrafficLedger::open(&store);
         Ok(Self {
             inner: Arc::new(Mutex::new(CoreState {
                 store,
@@ -270,9 +298,11 @@ impl PilotCore {
                 engine,
                 system_proxy: SystemProxyGuard::new(),
                 telemetry,
+                ledger,
                 geo_resolver,
                 dns_stream_task: None,
                 lan_ip,
+                last_lan_check_ts: now_unix(),
                 tun_admin_available,
                 last_core_memory_bytes: 0,
                 exit_ip: None,
@@ -1302,6 +1332,7 @@ impl PilotCore {
                 &ctrl_secret,
                 &st.settings.routing_mode,
                 &active.logical_slot_selections,
+                &st.settings.custom_rule_overrides,
             )?;
             let mobile_fd = if let Some((fd, mtu)) = st.mobile_tun_fd {
                 // Inject Android VpnService TUN file-descriptor block for Mihomo Meta gVisor stack.
@@ -1426,6 +1457,7 @@ impl PilotCore {
             &secret,
             &st.settings.routing_mode,
             &active.logical_slot_selections,
+            &st.settings.custom_rule_overrides,
         )?;
         st.engine.reload_yaml(&rendered).await?;
         for (group, target) in preserved {
@@ -1554,27 +1586,65 @@ impl PilotCore {
     }
 
     pub async fn poll_telemetry_once(&self) -> Result<TelemetrySnapshot> {
-        let mut st = self.inner.lock().await;
-        let eng_status = st.engine.status();
-        if eng_status.state == EngineState::Running {
-            if let Ok(conns) = st.engine.fetch_connections().await {
-                let dns_cap = st.settings.dns_capture;
-                let CoreState {
-                    telemetry,
-                    geo_resolver,
-                    ..
-                } = &mut *st;
-                telemetry.ingest_mihomo_snapshot(now_unix(), conns, geo_resolver, dns_cap);
+        let now = now_unix();
+        let mut network_changed = false;
+        let snap = {
+            let mut st = self.inner.lock().await;
+            // Detect LAN / Wi-Fi / adapter change every 8 seconds and trigger auto re-probe (`009-I`).
+            if now - st.last_lan_check_ts >= 8 {
+                st.last_lan_check_ts = now;
+                let latest_lan = network::detect_lan_ipv4();
+                if latest_lan != st.lan_ip {
+                    let prev_lan = st.lan_ip.clone();
+                    st.telemetry.push_log(
+                        now,
+                        "info",
+                        "network",
+                        format!(
+                            "Network interface changed: {} -> {} (auto re-probing exit IP)",
+                            prev_lan.as_deref().unwrap_or("none"),
+                            latest_lan.as_deref().unwrap_or("none")
+                        ),
+                    );
+                    st.lan_ip = latest_lan;
+                    network_changed = true;
+                }
             }
-            if let Some(os_mem) = eng_status.pid.and_then(network::read_process_memory_bytes) {
-                st.last_core_memory_bytes = os_mem;
-            } else if let Ok(core_mem) = st.engine.fetch_core_memory_bytes().await {
-                st.last_core_memory_bytes = core_mem;
+            let eng_status = st.engine.status();
+            if eng_status.state == EngineState::Running {
+                if let Ok(conns) = st.engine.fetch_connections().await {
+                    let dns_cap = st.settings.dns_capture;
+                    let CoreState {
+                        telemetry,
+                        ledger,
+                        geo_resolver,
+                        store,
+                        ..
+                    } = &mut *st;
+                    telemetry.ingest_mihomo_snapshot(now, conns, geo_resolver, dns_cap);
+                    let snap_conns = telemetry.snapshot().connections;
+                    ledger.ingest_connections(now, &snap_conns);
+                    ledger.maybe_flush(store, now, false);
+                }
+                if let Some(os_mem) = eng_status.pid.and_then(network::read_process_memory_bytes) {
+                    st.last_core_memory_bytes = os_mem;
+                } else if let Ok(core_mem) = st.engine.fetch_core_memory_bytes().await {
+                    st.last_core_memory_bytes = core_mem;
+                }
+            } else {
+                st.last_core_memory_bytes = 0;
+                let CoreState { ledger, store, .. } = &mut *st;
+                ledger.maybe_flush(store, now, false);
             }
-        } else {
-            st.last_core_memory_bytes = 0;
+            st.telemetry.snapshot()
+        };
+        if network_changed {
+            let core_clone = self.clone();
+            tokio::spawn(async move {
+                let _ = core_clone.refresh_exit_ip(None).await;
+            });
         }
-        Ok(st.telemetry.snapshot())
+        Ok(snap)
     }
 
     pub async fn close_all_connections(&self) -> Result<()> {
@@ -1676,6 +1746,232 @@ impl PilotCore {
             (st.store.clone(), rec)
         };
         pairing::fetch_fleet_routing_explain(&store, &record, &target, policy).await
+    }
+
+    pub async fn fleet_operate_plan(
+        &self,
+        profile_id: Option<Uuid>,
+        action: String,
+        resource_id: Option<String>,
+        payload: serde_json::Value,
+    ) -> Result<serde_json::Value> {
+        let (store, record) = self.resolve_paired_hub_record(profile_id).await?;
+        pairing::fleet_operate_plan(&store, &record, &action, resource_id, payload).await
+    }
+
+    pub async fn fleet_operate_commit(
+        &self,
+        profile_id: Option<Uuid>,
+        plan_id: String,
+        confirm_high_risk: bool,
+        biometric_attested: bool,
+    ) -> Result<serde_json::Value> {
+        let (store, record) = self.resolve_paired_hub_record(profile_id).await?;
+        let res = pairing::fleet_operate_commit(
+            &store,
+            &record,
+            &plan_id,
+            confirm_high_risk,
+            biometric_attested,
+        )
+        .await?;
+        let mut st = self.inner.lock().await;
+        st.telemetry.push_log(
+            now_unix(),
+            "info",
+            "fleet-l2",
+            format!("Committed Fleet Operate Level 2 plan {plan_id} (attested={biometric_attested})"),
+        );
+        Ok(res)
+    }
+
+    async fn resolve_paired_hub_record(
+        &self,
+        profile_id: Option<Uuid>,
+    ) -> Result<(PrivateStore, pairing::PairedHubRecord)> {
+        let st = self.inner.lock().await;
+        let entry = if let Some(pid) = profile_id {
+            st.profiles.iter().find(|p| p.id == pid)
+        } else {
+            st.profiles
+                .iter()
+                .find(|p| p.active && p.paired_hub.is_some())
+                .or_else(|| st.profiles.iter().find(|p| p.paired_hub.is_some()))
+        };
+        let entry = entry.ok_or_else(|| {
+            anyhow!("no paired Hub profile found; pair with a Hub first")
+        })?;
+        let rec = entry
+            .paired_hub
+            .clone()
+            .ok_or_else(|| anyhow!("selected profile is not a Native Pairing Hub profile"))?;
+        Ok((st.store.clone(), rec))
+    }
+
+    /// Adds a local rule override (e.g. `DOMAIN-SUFFIX,example.com,DIRECT`) at highest priority
+    /// and immediately hot-reloads Mihomo if running (`009-I`).
+    pub async fn add_rule_override(&self, raw_rule: String) -> Result<Vec<String>> {
+        let rule = raw_rule.trim().to_string();
+        ensure!(
+            !rule.is_empty() && !rule.contains('\n') && !rule.contains('\r') && rule.contains(','),
+            "invalid Mihomo rule syntax (expected e.g. DOMAIN-SUFFIX,example.com,DIRECT)"
+        );
+        let (rules, should_reload) = {
+            let mut st = self.inner.lock().await;
+            st.settings.custom_rule_overrides.retain(|r| !r.eq_ignore_ascii_case(&rule));
+            st.settings.custom_rule_overrides.insert(0, rule.clone());
+            if st.settings.custom_rule_overrides.len() > 256 {
+                st.settings.custom_rule_overrides.truncate(256);
+            }
+            st.store.write_json(SETTINGS_FILE, &st.settings)?;
+            st.telemetry.push_log(
+                now_unix(),
+                "info",
+                "routing",
+                format!("Added local rule override: {rule}"),
+            );
+            (
+                st.settings.custom_rule_overrides.clone(),
+                st.engine.status().state == EngineState::Running,
+            )
+        };
+        if should_reload {
+            let _ = self.reload_active_profile().await;
+        }
+        Ok(rules)
+    }
+
+    pub async fn remove_rule_override(&self, raw_rule: String) -> Result<Vec<String>> {
+        let target = raw_rule.trim();
+        let (rules, should_reload) = {
+            let mut st = self.inner.lock().await;
+            st.settings
+                .custom_rule_overrides
+                .retain(|r| !r.eq_ignore_ascii_case(target));
+            st.store.write_json(SETTINGS_FILE, &st.settings)?;
+            (
+                st.settings.custom_rule_overrides.clone(),
+                st.engine.status().state == EngineState::Running,
+            )
+        };
+        if should_reload {
+            let _ = self.reload_active_profile().await;
+        }
+        Ok(rules)
+    }
+
+    pub async fn explain_local_rule(&self, target: String) -> profiles::LocalRuleMatch {
+        let st = self.inner.lock().await;
+        let yaml = st
+            .profiles
+            .iter()
+            .find(|p| p.active)
+            .or_else(|| st.profiles.first())
+            .and_then(|p| std::fs::read_to_string(st.store.root().join(&p.yaml_file)).ok());
+        profiles::explain_local_rule(yaml.as_deref(), &st.settings.custom_rule_overrides, &target)
+    }
+
+    pub async fn query_ledger(&self, window: &str) -> ledger::LedgerSummary {
+        let mut st = self.inner.lock().await;
+        let now = now_unix();
+        let CoreState { ledger, store, .. } = &mut *st;
+        ledger.maybe_flush(store, now, true);
+        ledger.query(now, window)
+    }
+
+    pub async fn clear_ledger(&self) {
+        let mut st = self.inner.lock().await;
+        let CoreState { ledger, store, .. } = &mut *st;
+        ledger.clear(store);
+    }
+
+    pub async fn run_leak_check(&self) -> network::LeakCheckReport {
+        let (proxy_port, tun, ipv6, ks) = {
+            let st = self.inner.lock().await;
+            let p = if st.engine.status().state == EngineState::Running {
+                Some(st.settings.mixed_port)
+            } else {
+                None
+            };
+            (
+                p,
+                st.settings.tun_enabled || st.mobile_tun_fd.is_some(),
+                st.settings.android_ipv6_enabled,
+                st.settings.tun_kill_switch,
+            )
+        };
+        network::run_leak_self_check(proxy_port, tun, ipv6, ks).await
+    }
+
+    pub async fn check_for_updates(&self) -> updater::UpdateCheckResult {
+        let (custom_url, proxy_port) = {
+            let st = self.inner.lock().await;
+            let p = if st.engine.status().state == EngineState::Running {
+                Some(st.settings.mixed_port)
+            } else {
+                None
+            };
+            (st.settings.update_channel_url.clone(), p)
+        };
+        updater::check_for_updates(env!("CARGO_PKG_VERSION"), custom_url.as_deref(), proxy_port)
+            .await
+    }
+
+    pub async fn sync_pilot_prefs(
+        &self,
+        direction: &str,
+        profile_id: Option<Uuid>,
+    ) -> Result<serde_json::Value> {
+        let (store, record) = self.resolve_paired_hub_record(profile_id).await?;
+        let op = if direction == "push" { "set" } else { "get" };
+        let outgoing = if op == "set" {
+            let st = self.inner.lock().await;
+            Some(PilotSyncedPrefs {
+                dashboard_layout: st.settings.dashboard_layout.clone(),
+                hidden_cards: st.settings.hidden_cards.clone(),
+                skin: Some(st.settings.skin.clone()),
+                theme_mode: Some(st.settings.theme_mode.clone()),
+                language: Some(st.settings.language.clone()),
+                custom_rule_overrides: st.settings.custom_rule_overrides.clone(),
+            })
+        } else {
+            None
+        };
+        let (synced, rev) =
+            pairing::sync_pilot_prefs_with_hub(&store, &record, op, outgoing).await?;
+        let should_reload = if op == "get" {
+            let mut st = self.inner.lock().await;
+            if let Some(layout) = synced.dashboard_layout.clone() {
+                st.settings.dashboard_layout = Some(layout);
+            }
+            st.settings.hidden_cards = synced.hidden_cards.clone();
+            if let Some(skin) = synced.skin.clone() {
+                st.settings.skin = skin;
+            }
+            if let Some(theme) = synced.theme_mode.clone() {
+                st.settings.theme_mode = theme;
+            }
+            if let Some(lang) = synced.language.clone() {
+                st.settings.language = lang;
+            }
+            st.settings.custom_rule_overrides = synced.custom_rule_overrides.clone();
+            st.settings.pilot_prefs_revision = rev;
+            st.store.write_json(SETTINGS_FILE, &st.settings)?;
+            st.engine.status().state == EngineState::Running
+        } else {
+            let mut st = self.inner.lock().await;
+            st.settings.pilot_prefs_revision = rev;
+            st.store.write_json(SETTINGS_FILE, &st.settings)?;
+            false
+        };
+        if should_reload {
+            let _ = self.reload_active_profile().await;
+        }
+        Ok(serde_json::json!({
+            "direction": direction,
+            "pilot_prefs_revision": rev,
+            "pilot_prefs": synced,
+        }))
     }
 
     /// Injects an external MihomoConnectionsResponse (used for deterministic testing & preview).
