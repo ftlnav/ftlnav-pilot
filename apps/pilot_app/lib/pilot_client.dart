@@ -371,4 +371,28 @@ class PilotFfiClient {
 
   Future<void> setMihomoBinaryPath(String path) async =>
       _call('set_mihomo_binary_path', {'path': path});
+
+  Future<Map<String, dynamic>> fetchFleetSnapshot({
+    String? profileId,
+    String window = '24h',
+  }) async {
+    final data = await _call('fleet_snapshot', {
+      'profile_id': profileId,
+      'window': window,
+    });
+    return Map<String, dynamic>.from(data as Map);
+  }
+
+  Future<Map<String, dynamic>> fetchFleetRoutingExplain({
+    String? profileId,
+    required String target,
+    String? policy,
+  }) async {
+    final data = await _call('fleet_routing_explain', {
+      'profile_id': profileId,
+      'target': target,
+      'policy': policy,
+    });
+    return Map<String, dynamic>.from(data as Map);
+  }
 }

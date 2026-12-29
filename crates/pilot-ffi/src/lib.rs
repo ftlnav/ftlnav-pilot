@@ -122,6 +122,15 @@ enum FfiRequest {
     SetMihomoBinaryPath {
         path: String,
     },
+    FleetSnapshot {
+        profile_id: Option<String>,
+        window: Option<String>,
+    },
+    FleetRoutingExplain {
+        profile_id: Option<String>,
+        target: String,
+        policy: Option<String>,
+    },
 }
 
 fn c_string_from_json(value: Value) -> *mut c_char {
@@ -285,6 +294,26 @@ async fn dispatch(handle: &PilotFfiHandle, req: FfiRequest) -> Result<Value> {
             let exists = p.exists();
             core.set_runtime_mihomo_binary(p).await;
             Ok(json!({ "configured": true, "exists": exists }))
+        }
+        FfiRequest::FleetSnapshot { profile_id, window } => {
+            let pid = profile_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Uuid::parse_str)
+                .transpose()?;
+            core.fetch_fleet_snapshot(pid, window).await
+        }
+        FfiRequest::FleetRoutingExplain {
+            profile_id,
+            target,
+            policy,
+        } => {
+            let pid = profile_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Uuid::parse_str)
+                .transpose()?;
+            core.fetch_fleet_routing_explain(pid, target, policy).await
         }
     }
 }

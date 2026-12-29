@@ -236,6 +236,9 @@ class PilotSettings {
   final String language;
   final String delayTestUrl;
   final int pollIntervalMs;
+  final String androidPerAppMode;
+  final List<String> androidPerAppPackages;
+  final bool androidIpv6Enabled;
   final Map<String, dynamic> raw;
 
   const PilotSettings({
@@ -257,6 +260,9 @@ class PilotSettings {
     required this.language,
     required this.delayTestUrl,
     required this.pollIntervalMs,
+    this.androidPerAppMode = 'all',
+    this.androidPerAppPackages = const [],
+    this.androidIpv6Enabled = false,
     required this.raw,
   });
 
@@ -279,6 +285,10 @@ class PilotSettings {
         language: (j['language'] ?? 'zh-CN') as String,
         delayTestUrl: (j['delay_test_url'] ?? 'https://www.gstatic.com/generate_204') as String,
         pollIntervalMs: (j['poll_interval_ms'] ?? 1000) as int,
+        androidPerAppMode: (j['android_per_app_mode'] ?? 'all') as String,
+        androidPerAppPackages:
+            ((j['android_per_app_packages'] as List?) ?? const []).map((e) => e.toString()).toList(),
+        androidIpv6Enabled: (j['android_ipv6_enabled'] ?? false) as bool,
         raw: Map<String, dynamic>.from(j),
       );
 
@@ -300,6 +310,9 @@ class PilotSettings {
     String? skin,
     String? themeMode,
     String? language,
+    String? androidPerAppMode,
+    List<String>? androidPerAppPackages,
+    bool? androidIpv6Enabled,
   }) {
     final m = Map<String, dynamic>.from(raw);
     m['mixed_port'] = mixedPort ?? this.mixedPort;
@@ -316,6 +329,9 @@ class PilotSettings {
     m['skin'] = skin ?? this.skin;
     m['theme_mode'] = themeMode ?? this.themeMode;
     m['language'] = language ?? this.language;
+    m['android_per_app_mode'] = androidPerAppMode ?? this.androidPerAppMode;
+    m['android_per_app_packages'] = androidPerAppPackages ?? this.androidPerAppPackages;
+    m['android_ipv6_enabled'] = androidIpv6Enabled ?? this.androidIpv6Enabled;
     return m;
   }
 }
@@ -334,6 +350,8 @@ class ProfileEntry {
   final int revision;
   final String? hubOrigin;
   final String? hubFingerprint;
+  final bool fleetObserveAuthorized;
+  final int? fleetObserveExpiresAt;
 
   const ProfileEntry({
     required this.id,
@@ -349,6 +367,8 @@ class ProfileEntry {
     required this.revision,
     this.hubOrigin,
     this.hubFingerprint,
+    this.fleetObserveAuthorized = false,
+    this.fleetObserveExpiresAt,
   });
 
   factory ProfileEntry.fromJson(Map<String, dynamic> j) {
@@ -367,6 +387,8 @@ class ProfileEntry {
       revision: (j['revision'] ?? 1) as int,
       hubOrigin: hub?['hub_origin'] as String?,
       hubFingerprint: hub?['hub_key_fingerprint'] as String?,
+      fleetObserveAuthorized: (hub?['fleet_observe_authorized'] ?? false) as bool,
+      fleetObserveExpiresAt: hub?['fleet_observe_expires_at'] as int?,
     );
   }
 }

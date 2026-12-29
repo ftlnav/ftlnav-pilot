@@ -1,5 +1,7 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 
+import '../android_vpn_bridge.dart';
 import '../pilot_controller.dart';
 import '../widgets/sparkline_card.dart';
 
@@ -32,6 +34,38 @@ class _ProfilesPageState extends State<ProfilesPage> {
     super.dispose();
   }
 
+  Future<void> _scanQrAndRoute() async {
+    final raw = await AndroidVpnBridge.scanQrCode();
+    if (!mounted || raw == null || raw.trim().isEmpty) return;
+    final trimmed = raw.trim();
+    setState(() {
+      if (trimmed.startsWith('{') || trimmed.contains('/pair#')) {
+        _pairInputCtrl.text = trimmed;
+      } else if (trimmed.startsWith('http://') || trimmed.startsWith('https://')) {
+        _importTab = 0;
+        if (_impNameCtrl.text.trim().isEmpty) {
+          _impNameCtrl.text = 'FTLNAV-QR';
+        }
+        _impBodyCtrl.text = trimmed;
+      } else if (trimmed.contains('hysteria2://') ||
+          trimmed.contains('hy2://') ||
+          trimmed.contains('vless://')) {
+        _importTab = 1;
+        if (_impNameCtrl.text.trim().isEmpty) {
+          _impNameCtrl.text = 'FTLNAV-Node';
+        }
+        _impBodyCtrl.text = trimmed;
+      } else {
+        _pairInputCtrl.text = trimmed;
+      }
+    });
+    widget.ctrl.infoMessage = widget.ctrl.isZh
+        ? '已识别二维码内容并自动填入对应表单，请核对后点击提交'
+        : 'QR decoded and populated into the matching form';
+    // ignore: invalid_use_of_protected_member, invalid_use_of_visible_for_testing_member
+    widget.ctrl.notifyListeners();
+  }
+
   @override
   Widget build(BuildContext context) {
     final p = widget.palette;
@@ -41,177 +75,205 @@ class _ProfilesPageState extends State<ProfilesPage> {
     final profiles = ov?.profiles ?? const [];
     final pendings = ov?.pendingPairings ?? const [];
 
+    final pairingCard = BentoCard(
+      palette: p,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.verified_user_rounded, size: 16, color: p.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  isZh ? 'FTL Hub 原生配对 (native-pairing-v1)' : 'FTL Hub Native Pairing v1',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: p.text),
+                ),
+              ),
+              if (Platform.isAndroid)
+                OutlinedButton.icon(
+                  onPressed: _scanQrAndRoute,
+                  icon: const Icon(Icons.qr_code_scanner_rounded, size: 15),
+                  label: Text(isZh ? '扫码' : 'Scan QR'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          _field(p, _pairInputCtrl, isZh ? '粘贴 <origin>/pair#... 或 .ftlnav-pair JSON' : 'Paste carrier or .ftlnav-pair JSON', maxLines: 2),
+          const SizedBox(height: 8),
+          _field(p, _pairKeyCtrl, isZh ? 'Hub Ed25519 固定公钥（.ftlnav-pair 可留空）' : 'Hub Ed25519 Verify Key (optional for bundle)'),
+          const SizedBox(height: 10),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(backgroundColor: p.accent),
+            onPressed: ctrl.busy || _pairInputCtrl.text.trim().isEmpty
+                ? null
+                : () => ctrl.runAction(() async {
+                      await ctrl.client.pairBegin(_pairInputCtrl.text, hubVerifyKey: _pairKeyCtrl.text);
+                      _pairInputCtrl.clear();
+                    }),
+            icon: const Icon(Icons.link_rounded, size: 15),
+            label: Text(isZh ? '发起加密配对请求' : 'Begin Pairing'),
+          ),
+          for (final pend in pendings) ...[
+            const SizedBox(height: 12),
+            Container(
+              padding: const EdgeInsets.all(12),
+              decoration: BoxDecoration(
+                color: p.accentSoft,
+                borderRadius: BorderRadius.circular(10),
+                border: Border.all(color: p.accent),
+              ),
+              child: Column(
+                crossAxisAlignment: CrossAxisAlignment.start,
+                children: [
+                  Text('${pend.hubOrigin} · ${pend.scopeCount} endpoints',
+                      style: TextStyle(fontSize: 12, color: p.text, fontWeight: FontWeight.w600)),
+                  const SizedBox(height: 6),
+                  Text(
+                    pend.comparisonCode,
+                    style: TextStyle(
+                      fontSize: 28,
+                      fontWeight: FontWeight.w900,
+                      letterSpacing: 6,
+                      color: p.accent,
+                    ),
+                  ),
+                  const SizedBox(height: 8),
+                  _field(p, _pairLabelCtrl, isZh ? '备注名称（可选）' : 'Label (optional)'),
+                  const SizedBox(height: 8),
+                  Wrap(
+                    spacing: 8,
+                    runSpacing: 8,
+                    children: [
+                      FilledButton(
+                        style: FilledButton.styleFrom(backgroundColor: p.accent),
+                        onPressed: ctrl.busy
+                            ? null
+                            : () => ctrl.runAction(
+                                  () => ctrl.client.pairFinish(pend.pendingId, label: _pairLabelCtrl.text),
+                                  okNote: isZh ? '配对完成并同步配置' : 'Paired & synced',
+                                ),
+                        child: Text(isZh ? '已在 Hub 批准，完成配对' : 'Finish Pairing'),
+                      ),
+                      OutlinedButton(
+                        onPressed: ctrl.busy
+                            ? null
+                            : () => ctrl.runAction(() => ctrl.client.pairCancel(pend.pendingId)),
+                        child: Text(isZh ? '取消' : 'Cancel'),
+                      ),
+                    ],
+                  ),
+                ],
+              ),
+            ),
+          ],
+        ],
+      ),
+    );
+
+    final importCard = BentoCard(
+      palette: p,
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.start,
+        children: [
+          Row(
+            children: [
+              Icon(Icons.download_rounded, size: 16, color: p.accent),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  isZh ? '标准订阅 / 单节点 / 本地 YAML 导入' : 'Import Subscription / URI / YAML',
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: p.text),
+                ),
+              ),
+              if (Platform.isAndroid)
+                OutlinedButton.icon(
+                  onPressed: _scanQrAndRoute,
+                  icon: const Icon(Icons.qr_code_scanner_rounded, size: 15),
+                  label: Text(isZh ? '扫码导入' : 'Scan QR'),
+                ),
+            ],
+          ),
+          const SizedBox(height: 10),
+          Wrap(
+            spacing: 6,
+            runSpacing: 6,
+            children: [
+              for (final tab in [(0, 'Clash HTTPS'), (1, 'hysteria2 / vless'), (2, isZh ? '本地 YAML' : 'Local YAML')])
+                ChoiceChip(
+                  label: Text(tab.$2, style: const TextStyle(fontSize: 12)),
+                  selected: _importTab == tab.$1,
+                  onSelected: (_) => setState(() => _importTab = tab.$1),
+                ),
+            ],
+          ),
+          const SizedBox(height: 8),
+          _field(p, _impNameCtrl, isZh ? '配置名称 (如 FTLNAV)' : 'Profile Name'),
+          const SizedBox(height: 8),
+          _field(
+            p,
+            _impBodyCtrl,
+            _importTab == 0
+                ? 'https://...'
+                : _importTab == 1
+                    ? 'hysteria2://... / vless://...'
+                    : 'proxies:\n  - ...',
+            maxLines: 3,
+          ),
+          const SizedBox(height: 10),
+          FilledButton.icon(
+            style: FilledButton.styleFrom(backgroundColor: p.accent),
+            onPressed: ctrl.busy
+                ? null
+                : () {
+                    final n = _impNameCtrl.text.trim();
+                    final v = _impBodyCtrl.text.trim();
+                    if (n.isEmpty || v.isEmpty) return;
+                    ctrl.runAction(() async {
+                      if (_importTab == 0) {
+                        await ctrl.client.importUrl(n, v);
+                      } else if (_importTab == 1) {
+                        await ctrl.client.importUris(n, v);
+                      } else {
+                        await ctrl.client.importYaml(n, v);
+                      }
+                      _impNameCtrl.clear();
+                      _impBodyCtrl.clear();
+                    }, okNote: isZh ? '已导入 $n' : 'Imported $n');
+                  },
+            icon: const Icon(Icons.add_rounded, size: 15),
+            label: Text(isZh ? '导入配置' : 'Import'),
+          ),
+        ],
+      ),
+    );
+
     return SingleChildScrollView(
       child: Column(
         crossAxisAlignment: CrossAxisAlignment.stretch,
         children: [
-          Row(
-            crossAxisAlignment: CrossAxisAlignment.start,
-            children: [
-              // Native Pairing v1 Card
-              Expanded(
-                child: BentoCard(
-                  palette: p,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.verified_user_rounded, size: 16, color: p.accent),
-                          const SizedBox(width: 8),
-                          Text(
-                            isZh ? 'FTL Hub 原生配对 (native-pairing-v1)' : 'FTL Hub Native Pairing v1',
-                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: p.text),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      _field(p, _pairInputCtrl, isZh ? '粘贴 <origin>/pair#... 或 .ftlnav-pair JSON' : 'Paste carrier or .ftlnav-pair JSON', maxLines: 2),
-                      const SizedBox(height: 8),
-                      _field(p, _pairKeyCtrl, isZh ? 'Hub Ed25519 固定公钥（.ftlnav-pair 可留空）' : 'Hub Ed25519 Verify Key (optional for bundle)'),
-                      const SizedBox(height: 10),
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(backgroundColor: p.accent),
-                        onPressed: ctrl.busy || _pairInputCtrl.text.trim().isEmpty
-                            ? null
-                            : () => ctrl.runAction(() async {
-                                  await ctrl.client.pairBegin(_pairInputCtrl.text, hubVerifyKey: _pairKeyCtrl.text);
-                                  _pairInputCtrl.clear();
-                                }),
-                        icon: const Icon(Icons.link_rounded, size: 15),
-                        label: Text(isZh ? '发起加密配对请求' : 'Begin Pairing'),
-                      ),
-                      for (final pend in pendings) ...[
-                        const SizedBox(height: 12),
-                        Container(
-                          padding: const EdgeInsets.all(12),
-                          decoration: BoxDecoration(
-                            color: p.accentSoft,
-                            borderRadius: BorderRadius.circular(10),
-                            border: Border.all(color: p.accent),
-                          ),
-                          child: Column(
-                            crossAxisAlignment: CrossAxisAlignment.start,
-                            children: [
-                              Text('${pend.hubOrigin} · ${pend.scopeCount} endpoints',
-                                  style: TextStyle(fontSize: 12, color: p.text, fontWeight: FontWeight.w600)),
-                              const SizedBox(height: 6),
-                              Text(
-                                pend.comparisonCode,
-                                style: TextStyle(
-                                  fontSize: 28,
-                                  fontWeight: FontWeight.w900,
-                                  letterSpacing: 6,
-                                  color: p.accent,
-                                ),
-                              ),
-                              const SizedBox(height: 8),
-                              _field(p, _pairLabelCtrl, isZh ? '备注名称（可选）' : 'Label (optional)'),
-                              const SizedBox(height: 8),
-                              Row(
-                                children: [
-                                  FilledButton(
-                                    style: FilledButton.styleFrom(backgroundColor: p.accent),
-                                    onPressed: ctrl.busy
-                                        ? null
-                                        : () => ctrl.runAction(
-                                              () => ctrl.client.pairFinish(pend.pendingId, label: _pairLabelCtrl.text),
-                                              okNote: isZh ? '配对完成并同步配置' : 'Paired & synced',
-                                            ),
-                                    child: Text(isZh ? '已在 Hub 批准，完成配对' : 'Finish Pairing'),
-                                  ),
-                                  const SizedBox(width: 8),
-                                  OutlinedButton(
-                                    onPressed: ctrl.busy
-                                        ? null
-                                        : () => ctrl.runAction(() => ctrl.client.pairCancel(pend.pendingId)),
-                                    child: Text(isZh ? '取消' : 'Cancel'),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                      ],
-                    ],
-                  ),
-                ),
-              ),
-              const SizedBox(width: 12),
-
-              // Standard Import Card (Clash HTTPS / URI / YAML)
-              Expanded(
-                child: BentoCard(
-                  palette: p,
-                  child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                      Row(
-                        children: [
-                          Icon(Icons.download_rounded, size: 16, color: p.accent),
-                          const SizedBox(width: 8),
-                          Text(
-                            isZh ? '标准订阅 / 单节点 / 本地 YAML 导入' : 'Import Subscription / URI / YAML',
-                            style: TextStyle(fontSize: 14, fontWeight: FontWeight.w700, color: p.text),
-                          ),
-                        ],
-                      ),
-                      const SizedBox(height: 10),
-                      Row(
-                        children: [
-                          for (final tab in [(0, 'Clash HTTPS'), (1, 'hysteria2 / vless'), (2, isZh ? '本地 YAML' : 'Local YAML')])
-                            Padding(
-                              padding: const EdgeInsets.only(right: 6),
-                              child: ChoiceChip(
-                                label: Text(tab.$2, style: const TextStyle(fontSize: 12)),
-                                selected: _importTab == tab.$1,
-                                onSelected: (_) => setState(() => _importTab = tab.$1),
-                              ),
-                            ),
-                        ],
-                      ),
-                      const SizedBox(height: 8),
-                      _field(p, _impNameCtrl, isZh ? '配置名称 (如 FTLNAV)' : 'Profile Name'),
-                      const SizedBox(height: 8),
-                      _field(
-                        p,
-                        _impBodyCtrl,
-                        _importTab == 0
-                            ? 'https://...'
-                            : _importTab == 1
-                                ? 'hysteria2://... / vless://...'
-                                : 'proxies:\n  - ...',
-                        maxLines: 3,
-                      ),
-                      const SizedBox(height: 10),
-                      FilledButton.icon(
-                        style: FilledButton.styleFrom(backgroundColor: p.accent),
-                        onPressed: ctrl.busy
-                            ? null
-                            : () {
-                                final n = _impNameCtrl.text.trim();
-                                final v = _impBodyCtrl.text.trim();
-                                if (n.isEmpty || v.isEmpty) return;
-                                ctrl.runAction(() async {
-                                  if (_importTab == 0) {
-                                    await ctrl.client.importUrl(n, v);
-                                  } else if (_importTab == 1) {
-                                    await ctrl.client.importUris(n, v);
-                                  } else {
-                                    await ctrl.client.importYaml(n, v);
-                                  }
-                                  _impNameCtrl.clear();
-                                  _impBodyCtrl.clear();
-                                }, okNote: isZh ? '已导入 $n' : 'Imported $n');
-                              },
-                        icon: const Icon(Icons.add_rounded, size: 15),
-                        label: Text(isZh ? '导入配置' : 'Import'),
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ],
+          LayoutBuilder(
+            builder: (_, c) {
+              if (c.maxWidth >= 740) {
+                return Row(
+                  crossAxisAlignment: CrossAxisAlignment.start,
+                  children: [
+                    Expanded(child: pairingCard),
+                    const SizedBox(width: 12),
+                    Expanded(child: importCard),
+                  ],
+                );
+              }
+              return Column(
+                children: [
+                  pairingCard,
+                  const SizedBox(height: 12),
+                  importCard,
+                ],
+              );
+            },
           ),
           const SizedBox(height: 12),
 

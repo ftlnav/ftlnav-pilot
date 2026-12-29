@@ -14,12 +14,14 @@ use base64::Engine as _;
 use base64::engine::general_purpose::STANDARD;
 use ftlnav_spec::native_pairing::{
     BeginFrame, CONFIG_PATH, ChallengeFrame, ConfigFetchResponse, DeviceRef, ErrorFrame,
-    FinishFrame, HubRef, InvitationFrame, NATIVE_PAIRING_VERSION, NativePairingErrorCode,
-    PAIR_BEGIN_PATH, PAIR_FINISH_PATH, PairedFrame, REPORT_PATH, ReadConfigFrame, ReportFrame,
-    ReportOutcome, RevisionFrame, SESSION_PATH, ScopeEntry, ServiceProbeEntry,
-    ServiceProbesSyncRequest, SessionFrame, SessionRequestFrame, decode_invitation_carrier,
-    generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8, random_hex32, scope_sha256,
-    sha256_hex, sign_frame, validate_canonical_origin, validate_hex32, verify_frame,
+    FLEET_EXPLAIN_PATH, FLEET_SNAPSHOT_PATH, FinishFrame, FleetObserveSnapshotRequest,
+    FleetRoutingExplainRequest, HubRef, InvitationFrame, NATIVE_PAIRING_VERSION,
+    NativePairingErrorCode, PAIR_BEGIN_PATH, PAIR_FINISH_PATH, PairedFrame, REPORT_PATH,
+    ReadConfigFrame, ReportFrame, ReportOutcome, RevisionFrame, SESSION_PATH, ScopeEntry,
+    ServiceProbeEntry, ServiceProbesSyncRequest, SessionFrame, SessionRequestFrame,
+    decode_invitation_carrier, generate_ed25519_pkcs8, key_fingerprint, keypair_from_pkcs8,
+    random_hex32, scope_sha256, sha256_hex, sign_frame, validate_canonical_origin, validate_hex32,
+    verify_frame,
 };
 use reqwest::Client;
 use serde::{Deserialize, Serialize};
@@ -100,6 +102,10 @@ pub struct PairedHubRecord {
     pub last_group_naming_preset: Option<String>,
     pub subscription_id: Option<Uuid>,
     #[serde(default)]
+    pub fleet_observe_authorized: bool,
+    #[serde(default)]
+    pub fleet_observe_expires_at: Option<i64>,
+    #[serde(default)]
     pub net_opts: PairingNetworkOptions,
 }
 
@@ -115,6 +121,10 @@ pub struct VerifiedConfigBundle {
     pub service_probes: Vec<ServiceProbeEntry>,
     #[serde(default)]
     pub service_probes_revision: u64,
+    #[serde(default)]
+    pub fleet_observe_authorized: bool,
+    #[serde(default)]
+    pub fleet_observe_expires_at: Option<i64>,
 }
 
 pub fn now_unix() -> i64 {
@@ -392,6 +402,8 @@ pub async fn finish_pairing(
         last_routing_mode: None,
         last_group_naming_preset: None,
         subscription_id: None,
+        fleet_observe_authorized: false,
+        fleet_observe_expires_at: None,
         net_opts: pending.net_opts.clone(),
     })
 }
@@ -525,9 +537,139 @@ pub async fn sync_paired_hub(
             reapprove_at: session.reapprove_at,
             service_probes: payload.service_probes,
             service_probes_revision: payload.service_probes_revision,
+            fleet_observe_authorized: payload.fleet_observe_authorized,
+            fleet_observe_expires_at: payload.fleet_observe_expires_at,
         },
         session,
     ))
+}
+
+/// Acquires a verified short-lived Hub session for signed native device API requests.
+async fn acquire_device_session(
+    store: &PrivateStore,
+    record: &PairedHubRecord,
+) -> Result<(ring::signature::Ed25519KeyPair, Client, SessionFrame)> {
+    let pkcs8 = store
+        .read_sealed(&record.key_file)?
+        .ok_or_else(|| anyhow!("missing sealed device private key {}", record.key_file))?;
+    let (kp, _) = keypair_from_pkcs8(&pkcs8).map_err(|e| anyhow!("load device keypair: {e}"))?;
+    let client = build_http_client(&record.net_opts)?;
+
+    let device_ref = DeviceRef {
+        hub: HubRef {
+            id: record.hub_id,
+            origin: record.hub_origin.clone(),
+        },
+        account_id: record.account_id,
+        device_id: record.device_id,
+    };
+
+    let now = now_unix();
+    let s_nonce = random_hex32().map_err(|e| anyhow!("nonce: {e}"))?;
+    let mut sreq = SessionRequestFrame {
+        version: NATIVE_PAIRING_VERSION,
+        frame_type: "session_request".to_string(),
+        device: device_ref.clone(),
+        nonce: s_nonce.clone(),
+        expires_at: now + 45,
+        signature: String::new(),
+    };
+    sreq.signature = sign_frame(&sreq, &kp).map_err(|e| anyhow!("sign session_request: {e}"))?;
+    let session_url = format!("{}{SESSION_PATH}", record.hub_origin);
+    let sresp = client
+        .post(&session_url)
+        .json(&sreq)
+        .send()
+        .await
+        .with_context(|| format!("POST {session_url}"))?;
+    if !sresp.status().is_success() {
+        bail!(
+            "Hub rejected session request: {}",
+            decode_wire_error(sresp).await
+        );
+    }
+    let session: SessionFrame = sresp.json().await.context("decode SessionFrame")?;
+    verify_frame(&session, &session.signature, &record.hub_verify_key)
+        .map_err(|_| anyhow!("invalid_proof: Hub signature on SessionFrame failed"))?;
+    ensure!(
+        session.nonce == s_nonce && session.device == device_ref,
+        "invalid_proof: SessionFrame nonce or device mismatch"
+    );
+    Ok((kp, client, session))
+}
+
+/// Fetches a read-only Fleet Commander Level 1 (`fleet.observe`, `010-CMD`) snapshot from a
+/// paired Hub. Fails cleanly with a `403 forbidden` error unless explicitly granted on Hub.
+pub async fn fetch_fleet_observe_snapshot(
+    store: &PrivateStore,
+    record: &PairedHubRecord,
+    window: &str,
+) -> Result<serde_json::Value> {
+    let (kp, client, session) = acquire_device_session(store, record).await?;
+    let mut req = FleetObserveSnapshotRequest {
+        version: NATIVE_PAIRING_VERSION,
+        frame_type: "fleet_observe_snapshot".to_string(),
+        hub_id: record.hub_id,
+        device_id: record.device_id,
+        session_id: session.session_id,
+        issued_at: now_unix(),
+        nonce: random_hex32().map_err(|e| anyhow!("nonce: {e}"))?,
+        window: window.to_string(),
+        signature: String::new(),
+    };
+    req.signature = sign_frame(&req, &kp).map_err(|e| anyhow!("sign fleet_observe_snapshot: {e}"))?;
+
+    let url = format!("{}{FLEET_SNAPSHOT_PATH}", record.hub_origin);
+    let resp = client
+        .post(&url)
+        .json(&req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        bail!("Fleet observe denied or failed: {}", decode_wire_error(resp).await);
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .context("decode fleet_observe_snapshot JSON")
+}
+
+/// Invokes Hub's authoritative read-only Routing Explain evaluator under `fleet.observe` (`010-CMD`).
+pub async fn fetch_fleet_routing_explain(
+    store: &PrivateStore,
+    record: &PairedHubRecord,
+    target: &str,
+    policy: Option<String>,
+) -> Result<serde_json::Value> {
+    let (kp, client, session) = acquire_device_session(store, record).await?;
+    let mut req = FleetRoutingExplainRequest {
+        version: NATIVE_PAIRING_VERSION,
+        frame_type: "fleet_routing_explain".to_string(),
+        hub_id: record.hub_id,
+        device_id: record.device_id,
+        session_id: session.session_id,
+        issued_at: now_unix(),
+        nonce: random_hex32().map_err(|e| anyhow!("nonce: {e}"))?,
+        target: target.trim().to_string(),
+        policy,
+        subscription_id: record.subscription_id,
+        signature: String::new(),
+    };
+    req.signature = sign_frame(&req, &kp).map_err(|e| anyhow!("sign fleet_routing_explain: {e}"))?;
+
+    let url = format!("{}{FLEET_EXPLAIN_PATH}", record.hub_origin);
+    let resp = client
+        .post(&url)
+        .json(&req)
+        .send()
+        .await
+        .with_context(|| format!("POST {url}"))?;
+    if !resp.status().is_success() {
+        bail!("Fleet routing explain denied or failed: {}", decode_wire_error(resp).await);
+    }
+    resp.json::<serde_json::Value>()
+        .await
+        .context("decode fleet_routing_explain JSON")
 }
 
 /// Pushes an edited Service Probe catalog from a paired Pilot device back to the authoritative Hub

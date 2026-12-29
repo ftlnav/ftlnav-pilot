@@ -27,6 +27,14 @@ class PilotController extends ChangeNotifier {
   String? errorMessage;
   String? infoMessage;
 
+  // 010-CMD Fleet Commander Level 1 (fleet.observe read-only) state
+  Map<String, dynamic>? fleetSnapshot;
+  Map<String, dynamic>? fleetExplainResult;
+  bool fleetLoading = false;
+  bool fleetExplaining = false;
+  String? fleetError;
+  String? selectedFleetProfileId;
+
   PilotController({PilotFfiClient? client}) : client = client ?? PilotFfiClient();
 
   bool get isZh => (overview?.settings.language ?? 'zh-CN') != 'en';
@@ -117,8 +125,15 @@ class PilotController extends ChangeNotifier {
               ? '请先配对 FTL Hub 或导入订阅配置，再开启 Android VPN 隧道'
               : 'Pair with a Hub or import a profile before enabling Android VPN');
         }
-        final port = overview?.settings.mixedPort ?? 17890;
-        final res = await AndroidVpnBridge.startVpn(mixedPort: port, mtu: 1500);
+        final s = overview?.settings;
+        final port = s?.mixedPort ?? 17890;
+        final res = await AndroidVpnBridge.startVpn(
+          mixedPort: port,
+          mtu: 1500,
+          perAppMode: s?.androidPerAppMode ?? 'all',
+          selectedPackages: s?.androidPerAppPackages ?? const [],
+          ipv6Enabled: s?.androidIpv6Enabled ?? false,
+        );
         if (!res.started || res.tunFd < 0) {
           throw Exception(res.error ?? 'Android VpnService consent denied or failed');
         }
@@ -207,6 +222,43 @@ class PilotController extends ChangeNotifier {
       errorMessage = e.toString().replaceFirst('Exception: ', '');
     } finally {
       batchTesting = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> refreshFleetSnapshot({String? profileId, String window = '24h'}) async {
+    if (!client.isStarted) return;
+    final pid = profileId ?? selectedFleetProfileId;
+    selectedFleetProfileId = pid;
+    fleetLoading = true;
+    fleetError = null;
+    notifyListeners();
+    try {
+      fleetSnapshot = await client.fetchFleetSnapshot(profileId: pid, window: window);
+      await refreshAll();
+    } catch (e) {
+      fleetError = e.toString().replaceFirst('Exception: ', '');
+    } finally {
+      fleetLoading = false;
+      notifyListeners();
+    }
+  }
+
+  Future<void> runFleetExplain(String target, {String? profileId, String? policy}) async {
+    if (!client.isStarted || target.trim().isEmpty) return;
+    fleetExplaining = true;
+    fleetError = null;
+    notifyListeners();
+    try {
+      fleetExplainResult = await client.fetchFleetRoutingExplain(
+        profileId: profileId ?? selectedFleetProfileId,
+        target: target.trim(),
+        policy: policy,
+      );
+    } catch (e) {
+      fleetError = e.toString().replaceFirst('Exception: ', '');
+    } finally {
+      fleetExplaining = false;
       notifyListeners();
     }
   }

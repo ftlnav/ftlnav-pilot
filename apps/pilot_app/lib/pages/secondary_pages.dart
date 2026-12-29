@@ -1,5 +1,7 @@
+import 'dart:io';
 import 'package:flutter/material.dart';
 
+import '../android_vpn_bridge.dart';
 import '../models.dart';
 import '../pilot_controller.dart';
 import '../widgets/sparkline_card.dart';
@@ -250,6 +252,9 @@ class _SettingsPageState extends State<SettingsPage> {
   bool _dnsCapture = false;
   bool _autoStart = false;
   bool _closeToTray = true;
+  String _perAppMode = 'all';
+  List<String> _perAppPackages = [];
+  bool _androidIpv6 = false;
   bool _loaded = false;
 
   void _syncFromOverview() {
@@ -266,6 +271,105 @@ class _SettingsPageState extends State<SettingsPage> {
     _dnsCapture = s.dnsCapture;
     _autoStart = s.autoStart;
     _closeToTray = s.closeToTray;
+    _perAppMode = s.androidPerAppMode;
+    _perAppPackages = List<String>.from(s.androidPerAppPackages);
+    _androidIpv6 = s.androidIpv6Enabled;
+  }
+
+  Future<void> _openPerAppPickerDialog(BuildContext context, PilotPalette p, bool isZh) async {
+    final apps = await AndroidVpnBridge.listInstalledApps();
+    if (!context.mounted) return;
+    final selected = Set<String>.from(_perAppPackages);
+    var query = '';
+    var showSystem = false;
+
+    await showDialog<void>(
+      context: context,
+      builder: (ctx) => StatefulBuilder(
+        builder: (ctx, setDlg) {
+          final filtered = apps.where((a) {
+            if (!showSystem && a.isSystem) return false;
+            if (query.isEmpty) return true;
+            final q = query.toLowerCase();
+            return a.label.toLowerCase().contains(q) || a.packageName.toLowerCase().contains(q);
+          }).toList();
+          return AlertDialog(
+            backgroundColor: p.surface,
+            title: Text(
+              isZh ? '选择应用 (${selected.length} 已选)' : 'Select Apps (${selected.length})',
+              style: TextStyle(fontSize: 15, fontWeight: FontWeight.w700, color: p.text),
+            ),
+            content: SizedBox(
+              width: 440,
+              height: 420,
+              child: Column(
+                children: [
+                  TextField(
+                    style: TextStyle(fontSize: 13, color: p.text),
+                    decoration: InputDecoration(
+                      isDense: true,
+                      prefixIcon: Icon(Icons.search_rounded, size: 16, color: p.muted),
+                      hintText: isZh ? '按应用名或包名搜索...' : 'Search app or package...',
+                      filled: true,
+                      fillColor: p.surfaceAlt,
+                      border: OutlineInputBorder(borderRadius: BorderRadius.circular(8)),
+                    ),
+                    onChanged: (v) => setDlg(() => query = v.trim()),
+                  ),
+                  CheckboxListTile(
+                    dense: true,
+                    contentPadding: EdgeInsets.zero,
+                    value: showSystem,
+                    title: Text(isZh ? '显示系统应用' : 'Show system apps', style: TextStyle(fontSize: 12, color: p.muted)),
+                    onChanged: (v) => setDlg(() => showSystem = v ?? false),
+                  ),
+                  Expanded(
+                    child: filtered.isEmpty
+                        ? Center(
+                            child: Text(
+                              isZh ? '未找到匹配应用（仅在 Android 真机/模拟器中可读取列表）' : 'No matching installed apps',
+                              style: TextStyle(fontSize: 12, color: p.muted),
+                            ),
+                          )
+                        : ListView.builder(
+                            itemCount: filtered.length,
+                            itemBuilder: (_, i) {
+                              final app = filtered[i];
+                              final checked = selected.contains(app.packageName);
+                              return CheckboxListTile(
+                                dense: true,
+                                value: checked,
+                                title: Text(app.label, style: TextStyle(fontSize: 13, color: p.text)),
+                                subtitle: Text(app.packageName, style: TextStyle(fontSize: 11, color: p.muted)),
+                                onChanged: (v) => setDlg(() {
+                                  if (v == true) {
+                                    selected.add(app.packageName);
+                                  } else {
+                                    selected.remove(app.packageName);
+                                  }
+                                }),
+                              );
+                            },
+                          ),
+                  ),
+                ],
+              ),
+            ),
+            actions: [
+              TextButton(onPressed: () => Navigator.of(ctx).pop(), child: Text(isZh ? '取消' : 'Cancel')),
+              FilledButton(
+                style: FilledButton.styleFrom(backgroundColor: p.accent),
+                onPressed: () {
+                  setState(() => _perAppPackages = selected.toList()..sort());
+                  Navigator.of(ctx).pop();
+                },
+                child: Text(isZh ? '确定' : 'Apply'),
+              ),
+            ],
+          );
+        },
+      ),
+    );
   }
 
   @override
@@ -375,14 +479,71 @@ class _SettingsPageState extends State<SettingsPage> {
                         title: Text(isZh ? '启用实时 DNS 查询日志捕获' : 'Enable live DNS capture', style: TextStyle(fontSize: 12.5, color: p.text)),
                         onChanged: (v) => setState(() => _dnsCapture = v ?? false),
                       ),
+                      const Divider(height: 18),
+                      Text(
+                        isZh ? 'Android VPN 分应用代理、IPv6 与快捷磁贴 (009-C2)' : 'Android Per-App Proxy, IPv6 & Quick Tile (009-C2)',
+                        style: TextStyle(fontSize: 12.5, fontWeight: FontWeight.w700, color: p.accent),
+                      ),
+                      const SizedBox(height: 8),
+                      _dropdown(
+                        p,
+                        isZh ? '分应用代理模式' : 'Per-App Proxy Mode',
+                        _perAppMode,
+                        [
+                          ('all', isZh ? '代理全部应用 (默认)' : 'All Apps (Default)'),
+                          ('bypass', isZh ? '黑名单：绕过所选应用 (直连)' : 'Blacklist: Bypass Selected'),
+                          ('only', isZh ? '白名单：仅代理所选应用' : 'Whitelist: Only Selected'),
+                        ],
+                        (v) => setState(() => _perAppMode = v),
+                      ),
+                      const SizedBox(height: 6),
+                      if (_perAppMode != 'all')
+                        Wrap(
+                          spacing: 8,
+                          runSpacing: 6,
+                          crossAxisAlignment: WrapCrossAlignment.center,
+                          children: [
+                            OutlinedButton.icon(
+                              onPressed: () => _openPerAppPickerDialog(context, p, isZh),
+                              icon: const Icon(Icons.apps_rounded, size: 15),
+                              label: Text(
+                                isZh
+                                    ? '选择应用 (${_perAppPackages.length} 已选)'
+                                    : 'Pick Apps (${_perAppPackages.length})',
+                              ),
+                            ),
+                            if (_perAppPackages.isNotEmpty)
+                              TextButton(
+                                onPressed: () => setState(() => _perAppPackages = []),
+                                child: Text(isZh ? '清空' : 'Clear'),
+                              ),
+                          ],
+                        ),
+                      CheckboxListTile(
+                        dense: true,
+                        contentPadding: EdgeInsets.zero,
+                        value: _androidIpv6,
+                        title: Text(
+                          isZh ? 'Android TUN 启用 IPv6 路由 (::/0)' : 'Enable Android TUN IPv6 routing (::/0)',
+                          style: TextStyle(fontSize: 12.5, color: p.text),
+                        ),
+                        onChanged: (v) => setState(() => _androidIpv6 = v ?? false),
+                      ),
+                      Text(
+                        isZh
+                            ? '提示：在 Android 下拉控制中心点击编辑，即可添加「FTL Nav Pilot」系统快捷磁贴一键开关 VPN。'
+                            : 'Tip: Edit Android Quick Settings shade to add the FTL Nav Pilot one-tap VPN tile.',
+                        style: TextStyle(fontSize: 11, color: p.muted),
+                      ),
                       const SizedBox(height: 10),
                       FilledButton.icon(
                         style: FilledButton.styleFrom(backgroundColor: p.accent),
                         onPressed: ctrl.busy || s == null
                             ? null
                             : () {
+                                final port = int.tryParse(_portCtrl.text.trim()) ?? s.mixedPort;
                                 final next = s.toJsonWith(
-                                  mixedPort: int.tryParse(_portCtrl.text.trim()) ?? s.mixedPort,
+                                  mixedPort: port,
                                   mihomoBinaryPath: _mihomoCtrl.text.trim().isEmpty ? null : _mihomoCtrl.text.trim(),
                                   clearMihomo: _mihomoCtrl.text.trim().isEmpty,
                                   geoipMmdbPath: _mmdbCtrl.text.trim().isEmpty ? null : _mmdbCtrl.text.trim(),
@@ -394,8 +555,21 @@ class _SettingsPageState extends State<SettingsPage> {
                                   dnsCapture: _dnsCapture,
                                   autoStart: _autoStart,
                                   closeToTray: _closeToTray,
+                                  androidPerAppMode: _perAppMode,
+                                  androidPerAppPackages: _perAppPackages,
+                                  androidIpv6Enabled: _androidIpv6,
                                 );
-                                ctrl.runAction(() => ctrl.client.updateSettings(next), okNote: isZh ? '设置已保存' : 'Settings saved');
+                                ctrl.runAction(() async {
+                                  await ctrl.client.updateSettings(next);
+                                  if (Platform.isAndroid) {
+                                    await AndroidVpnBridge.saveVpnPrefs(
+                                      mixedPort: port,
+                                      perAppMode: _perAppMode,
+                                      selectedPackages: _perAppPackages,
+                                      ipv6Enabled: _androidIpv6,
+                                    );
+                                  }
+                                }, okNote: isZh ? '设置已保存' : 'Settings saved');
                               },
                         icon: const Icon(Icons.save_rounded, size: 15),
                         label: Text(isZh ? '保存设置' : 'Save Settings'),
