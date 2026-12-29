@@ -8,6 +8,24 @@ class AndroidPlatformDirs {
   const AndroidPlatformDirs({required this.filesDir, required this.nativeLibDir});
 }
 
+class AndroidInstalledApp {
+  final String packageName;
+  final String label;
+  final bool isSystem;
+
+  const AndroidInstalledApp({
+    required this.packageName,
+    required this.label,
+    required this.isSystem,
+  });
+
+  factory AndroidInstalledApp.fromMap(Map<dynamic, dynamic> m) => AndroidInstalledApp(
+        packageName: (m['packageName'] ?? '') as String,
+        label: (m['label'] ?? m['packageName'] ?? '') as String,
+        isSystem: (m['isSystem'] ?? false) as bool,
+      );
+}
+
 class AndroidVpnStartResult {
   final bool started;
   final int tunFd;
@@ -22,7 +40,8 @@ class AndroidVpnStartResult {
   });
 }
 
-/// Thin MethodChannel bridge to Android `MainActivity` + `PilotVpnService` (`009-C`).
+/// Thin MethodChannel bridge to Android `MainActivity`, `PilotVpnService`,
+/// `PilotQuickTileService`, and `QrScannerActivity` (`009-C` + `009-C2`).
 class AndroidVpnBridge {
   static const _channel = MethodChannel('ftlnav.pilot/android_vpn');
 
@@ -44,7 +63,9 @@ class AndroidVpnBridge {
   static Future<AndroidVpnStartResult> startVpn({
     int mixedPort = 17890,
     int mtu = 1500,
-    List<String> disallowedPackages = const [],
+    String perAppMode = 'all',
+    List<String> selectedPackages = const [],
+    bool ipv6Enabled = false,
   }) async {
     if (!Platform.isAndroid) {
       return const AndroidVpnStartResult(
@@ -58,7 +79,9 @@ class AndroidVpnBridge {
       final res = await _channel.invokeMapMethod<String, dynamic>('startVpn', {
         'mixedPort': mixedPort,
         'mtu': mtu,
-        'disallowedPackages': disallowedPackages,
+        'perAppMode': perAppMode,
+        'selectedPackages': selectedPackages,
+        'ipv6Enabled': ipv6Enabled,
       });
       return AndroidVpnStartResult(
         started: (res?['started'] ?? false) as bool,
@@ -73,6 +96,51 @@ class AndroidVpnBridge {
         mtu: mtu,
         error: e.toString(),
       );
+    }
+  }
+
+  static Future<bool> saveVpnPrefs({
+    required int mixedPort,
+    int mtu = 1500,
+    required String perAppMode,
+    required List<String> selectedPackages,
+    required bool ipv6Enabled,
+  }) async {
+    if (!Platform.isAndroid) return true;
+    try {
+      final res = await _channel.invokeMethod<bool>('saveVpnPrefs', {
+        'mixedPort': mixedPort,
+        'mtu': mtu,
+        'perAppMode': perAppMode,
+        'selectedPackages': selectedPackages,
+        'ipv6Enabled': ipv6Enabled,
+      });
+      return res ?? false;
+    } catch (_) {
+      return false;
+    }
+  }
+
+  static Future<List<AndroidInstalledApp>> listInstalledApps() async {
+    if (!Platform.isAndroid) return const [];
+    try {
+      final list = await _channel.invokeListMethod<dynamic>('listInstalledApps');
+      if (list == null) return const [];
+      return list
+          .whereType<Map<dynamic, dynamic>>()
+          .map(AndroidInstalledApp.fromMap)
+          .toList();
+    } catch (_) {
+      return const [];
+    }
+  }
+
+  static Future<String?> scanQrCode() async {
+    if (!Platform.isAndroid) return null;
+    try {
+      return await _channel.invokeMethod<String?>('scanQrCode');
+    } catch (_) {
+      return null;
     }
   }
 

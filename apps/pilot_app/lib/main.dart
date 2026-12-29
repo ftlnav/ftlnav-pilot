@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import 'pages/dashboard_page.dart';
+import 'pages/fleet_commander_page.dart';
 import 'pages/profiles_page.dart';
 import 'pages/proxies_page.dart';
 import 'pages/secondary_pages.dart';
@@ -235,6 +236,8 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
         return RequestsPage(palette: p, ctrl: _ctrl);
       case 4:
         return ToolsPage(palette: p, ctrl: _ctrl);
+      case 5:
+        return FleetCommanderPage(palette: p, ctrl: _ctrl);
       default:
         return SettingsPage(palette: p, ctrl: _ctrl);
     }
@@ -262,6 +265,7 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
       (Icons.description_rounded, isZh ? '配置' : 'Profiles'),
       (Icons.history_rounded, isZh ? '请求' : 'Requests'),
       (Icons.build_rounded, isZh ? '工具' : 'Tools'),
+      (Icons.radar_rounded, isZh ? '舰队' : 'Fleet'),
       (Icons.settings_rounded, isZh ? '设置' : 'Settings'),
     ];
 
@@ -298,7 +302,9 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
     List<(IconData, String)> navItems,
     dynamic activeProf,
   ) {
-    final mobileNavIdx = _tabIndex.clamp(0, 5);
+    // 5 crisp mobile bottom destinations: Dashboard(0), Proxies(1), Profiles(2), Fleet(5), Settings(6)
+    const mobileTabMap = [0, 1, 2, 5, 6];
+    final mobileNavIdx = mobileTabMap.indexOf(_tabIndex).clamp(0, mobileTabMap.length - 1);
     return Scaffold(
       backgroundColor: p.canvas,
       appBar: AppBar(
@@ -339,6 +345,11 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
           ],
         ),
         actions: [
+          IconButton(
+            icon: Icon(Icons.history_rounded, size: 20, color: _tabIndex == 3 ? p.accent : p.muted),
+            tooltip: isZh ? '请求与日志' : 'Requests',
+            onPressed: () => setState(() => _tabIndex = 3),
+          ),
           IconButton(
             icon: Icon(Icons.monitor_heart_outlined, size: 20, color: p.accent),
             tooltip: isZh ? '服务状态' : 'Service Health',
@@ -385,13 +396,13 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
         indicatorColor: p.accentSoft,
         selectedIndex: mobileNavIdx,
         height: 62,
-        onDestinationSelected: (i) => setState(() => _tabIndex = i),
+        onDestinationSelected: (i) => setState(() => _tabIndex = mobileTabMap[i]),
         destinations: [
-          for (final item in navItems)
+          for (final realIdx in mobileTabMap)
             NavigationDestination(
-              icon: Icon(item.$1, size: 20, color: p.muted),
-              selectedIcon: Icon(item.$1, size: 20, color: p.accent),
-              label: item.$2,
+              icon: Icon(navItems[realIdx].$1, size: 20, color: p.muted),
+              selectedIcon: Icon(navItems[realIdx].$1, size: 20, color: p.accent),
+              label: navItems[realIdx].$2,
             ),
         ],
       ),
@@ -419,8 +430,9 @@ class _PilotAppState extends State<PilotApp> with WidgetsBindingObserver {
         const SingleActivator(LogicalKeyboardKey.digit4, control: true): () => setState(() => _tabIndex = 3),
         const SingleActivator(LogicalKeyboardKey.digit5, control: true): () => setState(() => _tabIndex = 4),
         const SingleActivator(LogicalKeyboardKey.digit6, control: true): () => setState(() => _tabIndex = 5),
+        const SingleActivator(LogicalKeyboardKey.digit7, control: true): () => setState(() => _tabIndex = 6),
         const SingleActivator(LogicalKeyboardKey.keyR, control: true): () => _ctrl.refreshAll(),
-        const SingleActivator(LogicalKeyboardKey.comma, control: true): () => setState(() => _tabIndex = 5),
+        const SingleActivator(LogicalKeyboardKey.comma, control: true): () => setState(() => _tabIndex = 6),
         const SingleActivator(LogicalKeyboardKey.escape): () {
           if (_probeDrawerOpen) setState(() => _probeDrawerOpen = false);
         },

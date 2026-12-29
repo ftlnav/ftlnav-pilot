@@ -2,6 +2,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:ftlnav_pilot/main.dart';
 import 'package:ftlnav_pilot/models.dart';
+import 'package:ftlnav_pilot/pages/fleet_commander_page.dart';
 import 'package:ftlnav_pilot/pilot_controller.dart';
 import 'package:ftlnav_pilot/widgets/geo_map_widget.dart';
 import 'package:ftlnav_pilot/widgets/sparkline_card.dart';
@@ -208,6 +209,79 @@ void main() {
     expect(downNarrowMid.dx, greaterThan(upNarrowMid.dx), reason: 'Real-time magnet drag MUST remain active at narrow 960x640 desktop widths');
     await narrowGesture.up();
     await tester.pumpAndSettle();
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('FleetCommanderPage renders authorized read-only snapshot & routing explain cleanly', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final ctrl = PilotController()
+      ..initializing = false
+      ..overview = _sampleOverview(skin: 'flight-hud')
+      ..fleetSnapshot = {
+        'scope': 'hub_federated_proxy_only',
+        'read_only': true,
+        'excludes_client_direct': true,
+        'fleet_observe_expires_at': '2027-01-05T00:00:00Z',
+        'hub': {
+          'name': 'Mos Eisley Hub',
+          'product_version': '0.1.0-rc.20',
+          'health': 'ready',
+          'counts': {'subscriptions': 3},
+        },
+        'diagnostics': {'active_grants': 2, 'rules_status': 'ready'},
+        'telemetry': {
+          'upload_bps': 128000,
+          'download_bps': 512000,
+          'upload_bytes_24h': 4096000,
+          'download_bytes_24h': 16384000,
+        },
+        'outposts': [
+          {
+            'outpost_id': 'op-1',
+            'name': 'Bay 94 LAX',
+            'status': 'active',
+            'advertise_host': 'lax.example.invalid',
+            'endpoint_count': 2,
+            'healthy_endpoint_count': 2,
+            'upload_bps': 128000,
+            'download_bps': 512000,
+            'upload_bytes_24h': 4096000,
+            'download_bytes_24h': 16384000,
+            'geo': {'lat': 34.05, 'lon': -118.24, 'country_code': 'US', 'city': 'Los Angeles'},
+          },
+        ],
+        'endpoints': [],
+        'alerts': [],
+      }
+      ..fleetExplainResult = {
+        'target': 'github.com',
+        'trace': {
+          'policy': 'cn-whitelist-v1',
+          'action': 'PROXY',
+          'steps': [
+            {'stage': 'overrides', 'matched': false, 'result': 'skip'},
+            {'stage': 'gfw_set', 'matched': true, 'result': 'PROXY'},
+          ],
+        },
+      };
+
+    final p = PilotPalette.resolve('flight-hud', 'dark', Brightness.dark);
+    await tester.pumpWidget(
+      MaterialApp(
+        home: Scaffold(
+          body: FleetCommanderPage(palette: p, ctrl: ctrl),
+        ),
+      ),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('010-CMD · READ-ONLY'), findsOneWidget);
+    expect(find.textContaining('Mos Eisley Hub'), findsOneWidget);
+    expect(find.textContaining('Bay 94 LAX'), findsOneWidget);
+    expect(find.textContaining('github.com'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 }

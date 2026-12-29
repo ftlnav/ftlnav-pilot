@@ -22,8 +22,8 @@ android {
         applicationId = "dev.ftlnav.ftlnav_pilot"
         minSdk = 24
         targetSdk = 35
-        versionCode = 5
-        versionName = "0.2.0-alpha.4"
+        versionCode = 6
+        versionName = "0.2.0-alpha.5"
     }
 
     packaging {
@@ -43,4 +43,8 @@ android {
 
 flutter {
     source = "../.."
+}
+
+dependencies {
+    implementation("com.google.zxing:core:3.5.3")
 }

@@ -4,14 +4,16 @@ import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
 import android.app.PendingIntent
+import android.content.Context
 import android.content.Intent
 import android.net.VpnService
 import android.os.Build
 import android.os.ParcelFileDescriptor
 
 /**
- * Thin GPL-3.0 Android VpnService establishing a loop-free TUN interface and
- * exposing the native `tun_fd` to shared Rust `pilot-core` + `libmihomo.so`.
+ * Thin GPL-3.0 Android VpnService establishing a loop-free TUN interface with
+ * Per-App Proxy (all / bypass blacklist / only whitelist), optional IPv6 routing,
+ * Quick Settings Tile sync, and native `tun_fd` handoff to Rust `pilot-core` + `libmihomo.so`.
  */
 class PilotVpnService : VpnService() {
     private var tunInterface: ParcelFileDescriptor? = null
@@ -22,6 +24,10 @@ class PilotVpnService : VpnService() {
         const val EXTRA_MTU = "mtu"
         const val EXTRA_MIXED_PORT = "mixed_port"
         const val EXTRA_DISALLOWED = "disallowed_packages"
+        const val EXTRA_PER_APP_MODE = "per_app_mode" // "all" | "bypass" | "only"
+        const val EXTRA_SELECTED_PACKAGES = "selected_packages"
+        const val EXTRA_IPV6 = "ipv6_enabled"
+        const val PREFS_NAME = "ftlnav_pilot_vpn_prefs"
         private const val CHANNEL_ID = "ftlnav_pilot_vpn"
         private const val NOTIF_ID = 9001
 
@@ -44,6 +50,24 @@ class PilotVpnService : VpnService() {
         fun clearPendingError() {
             lastError = null
         }
+
+        fun savePrefs(
+            context: Context,
+            mixedPort: Int,
+            mtu: Int,
+            perAppMode: String,
+            selectedPackages: List<String>,
+            ipv6Enabled: Boolean
+        ) {
+            context.getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+                .edit()
+                .putInt("mixed_port", mixedPort)
+                .putInt("mtu", mtu)
+                .putString("per_app_mode", perAppMode)
+                .putStringSet("selected_packages", selectedPackages.toSet())
+                .putBoolean("ipv6_enabled", ipv6Enabled)
+                .apply()
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
@@ -54,14 +78,26 @@ class PilotVpnService : VpnService() {
             return START_NOT_STICKY
         }
 
-        // Reset stale errors immediately on new start attempt before establishing TUN.
         lastError = null
-        val mtu = intent?.getIntExtra(EXTRA_MTU, 1500) ?: 1500
-        val mixedPort = intent?.getIntExtra(EXTRA_MIXED_PORT, 17890) ?: 17890
-        val disallowed = intent?.getStringArrayListExtra(EXTRA_DISALLOWED) ?: arrayListOf()
+        val prefs = getSharedPreferences(PREFS_NAME, Context.MODE_PRIVATE)
+        val mtu = intent?.getIntExtra(EXTRA_MTU, prefs.getInt("mtu", 1500)) ?: 1500
+        val mixedPort = intent?.getIntExtra(EXTRA_MIXED_PORT, prefs.getInt("mixed_port", 17890)) ?: 17890
+        val perAppMode = intent?.getStringExtra(EXTRA_PER_APP_MODE)
+            ?: prefs.getString("per_app_mode", "all")
+            ?: "all"
+        val selectedPackages = intent?.getStringArrayListExtra(EXTRA_SELECTED_PACKAGES)
+            ?: intent?.getStringArrayListExtra(EXTRA_DISALLOWED)
+            ?: ArrayList(prefs.getStringSet("selected_packages", emptySet()) ?: emptySet())
+        val ipv6Enabled = if (intent?.hasExtra(EXTRA_IPV6) == true) {
+            intent.getBooleanExtra(EXTRA_IPV6, false)
+        } else {
+            prefs.getBoolean("ipv6_enabled", false)
+        }
+
+        savePrefs(this, mixedPort, mtu, perAppMode, selectedPackages, ipv6Enabled)
 
         ensureNotificationChannel()
-        startForeground(NOTIF_ID, buildNotification(mixedPort))
+        startForeground(NOTIF_ID, buildNotification(mixedPort, perAppMode, ipv6Enabled))
 
         try {
             closeTunFdOnly()
@@ -72,16 +108,45 @@ class PilotVpnService : VpnService() {
                 .addDnsServer("172.19.0.2")
                 .addRoute("0.0.0.0", 0)
 
-            // Prevent routing loops by always excluding FTL Nav Pilot (and its libmihomo.so child).
-            try {
-                builder.addDisallowedApplication(packageName)
-            } catch (_: Exception) {
+            if (ipv6Enabled) {
+                builder
+                    .addAddress("fdfe:dcba:9876::1", 126)
+                    .addDnsServer("fdfe:dcba:9876::2")
+                    .addRoute("::", 0)
             }
-            for (pkg in disallowed) {
-                if (pkg.isNotBlank() && pkg != packageName) {
+
+            if (perAppMode == "only" && selectedPackages.isNotEmpty()) {
+                // Whitelist mode: ONLY route explicitly selected apps (never include self to prevent loops).
+                var addedAny = false
+                for (pkg in selectedPackages) {
+                    if (pkg.isNotBlank() && pkg != packageName) {
+                        try {
+                            builder.addAllowedApplication(pkg)
+                            addedAny = true
+                        } catch (_: Exception) {
+                        }
+                    }
+                }
+                if (!addedAny) {
                     try {
-                        builder.addDisallowedApplication(pkg)
+                        builder.addDisallowedApplication(packageName)
                     } catch (_: Exception) {
+                    }
+                }
+            } else {
+                // Default ("all") or Blacklist ("bypass") mode: always exclude FTL Nav Pilot (loop-free!).
+                try {
+                    builder.addDisallowedApplication(packageName)
+                } catch (_: Exception) {
+                }
+                if (perAppMode == "bypass") {
+                    for (pkg in selectedPackages) {
+                        if (pkg.isNotBlank() && pkg != packageName) {
+                            try {
+                                builder.addDisallowedApplication(pkg)
+                            } catch (_: Exception) {
+                            }
+                        }
                     }
                 }
             }
@@ -97,6 +162,7 @@ class PilotVpnService : VpnService() {
             activeMtu = mtu
             isActive = true
             lastError = null
+            PilotQuickTileService.requestSync(this)
         } catch (e: Exception) {
             lastError = e.message ?: e.toString()
             teardownAndStopForeground()
@@ -124,6 +190,7 @@ class PilotVpnService : VpnService() {
         } catch (_: Exception) {
         }
         tunInterface = null
+        PilotQuickTileService.requestSync(this)
     }
 
     private fun teardownAndStopForeground() {
@@ -151,7 +218,7 @@ class PilotVpnService : VpnService() {
         }
     }
 
-    private fun buildNotification(mixedPort: Int): Notification {
+    private fun buildNotification(mixedPort: Int, perAppMode: String, ipv6: Boolean): Notification {
         val openIntent = PendingIntent.getActivity(
             this,
             0,
@@ -171,9 +238,15 @@ class PilotVpnService : VpnService() {
             @Suppress("DEPRECATION")
             Notification.Builder(this)
         }
+        val modeTag = when (perAppMode) {
+            "bypass" -> "Bypass"
+            "only" -> "Whitelist"
+            else -> "All Apps"
+        }
+        val ipTag = if (ipv6) "IPv4+IPv6" else "IPv4"
         return builder
             .setContentTitle("FTL Nav Pilot")
-            .setContentText("TUN tunnel active · mixed port $mixedPort")
+            .setContentText("TUN active · port $mixedPort · $modeTag · $ipTag")
             .setSmallIcon(android.R.drawable.ic_lock_lock)
             .setOngoing(true)
             .setContentIntent(openIntent)

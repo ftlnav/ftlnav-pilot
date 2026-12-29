@@ -39,6 +39,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_per_app_mode() -> String {
+    "all".into()
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 pub struct WindowBounds {
     pub width: u32,
@@ -86,6 +90,12 @@ pub struct PilotSettings {
     pub language: String,   // "zh-CN" | "en"
     pub delay_test_url: String,
     pub poll_interval_ms: u64,
+    #[serde(default = "default_per_app_mode")]
+    pub android_per_app_mode: String, // "all" | "bypass" | "only"
+    #[serde(default)]
+    pub android_per_app_packages: Vec<String>,
+    #[serde(default)]
+    pub android_ipv6_enabled: bool,
 }
 
 impl Default for PilotSettings {
@@ -113,6 +123,9 @@ impl Default for PilotSettings {
             language: "zh-CN".into(),
             delay_test_url: "https://www.gstatic.com/generate_204".into(),
             poll_interval_ms: 1000,
+            android_per_app_mode: "all".into(),
+            android_per_app_packages: Vec::new(),
+            android_ipv6_enabled: false,
         }
     }
 }
@@ -1054,6 +1067,8 @@ impl PilotCore {
             new_reapprove,
             synced_probes,
             synced_probes_rev,
+            fleet_obs_auth,
+            fleet_obs_exp,
             report_ctx,
         ) = match entry_snapshot.kind {
             ProfileKind::PairedHub => {
@@ -1070,6 +1085,8 @@ impl PilotCore {
                     Some(bundle.reapprove_at),
                     bundle.service_probes,
                     bundle.service_probes_revision,
+                    bundle.fleet_observe_authorized,
+                    bundle.fleet_observe_expires_at,
                     Some((record, session.session_id)),
                 )
             }
@@ -1106,6 +1123,8 @@ impl PilotCore {
                     None,
                     Vec::new(),
                     0,
+                    false,
+                    None,
                     None,
                 )
             }
@@ -1145,6 +1164,8 @@ impl PilotCore {
                     hub.last_synced_at = Some(now_unix());
                     hub.last_routing_mode = new_mode;
                     hub.last_group_naming_preset = new_preset;
+                    hub.fleet_observe_authorized = fleet_obs_auth;
+                    hub.fleet_observe_expires_at = fleet_obs_exp;
                     if let Some(ra) = new_reapprove {
                         hub.reapprove_at = Some(ra);
                     }
@@ -1570,6 +1591,91 @@ impl PilotCore {
             st.engine.close_connection(&id).await?;
         }
         Ok(())
+    }
+
+    /// Fetches a read-only Fleet Commander Level 1 (`fleet.observe`, `010-CMD`) snapshot from
+    /// the selected (or active) paired Hub. Also updates cached `fleet_observe_authorized` flag.
+    pub async fn fetch_fleet_snapshot(
+        &self,
+        profile_id: Option<Uuid>,
+        window: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let (store, target_id, record) = {
+            let st = self.inner.lock().await;
+            let entry = if let Some(pid) = profile_id {
+                st.profiles.iter().find(|p| p.id == pid)
+            } else {
+                st.profiles
+                    .iter()
+                    .find(|p| p.active && p.paired_hub.is_some())
+                    .or_else(|| st.profiles.iter().find(|p| p.paired_hub.is_some()))
+            };
+            let entry = entry.ok_or_else(|| {
+                anyhow!("no paired Hub profile found; pair with a Hub first to use Fleet Commander")
+            })?;
+            let rec = entry
+                .paired_hub
+                .clone()
+                .ok_or_else(|| anyhow!("selected profile is not a Native Pairing Hub profile"))?;
+            (st.store.clone(), entry.id, rec)
+        };
+
+        let win = window.unwrap_or_else(|| "24h".into());
+        let res = pairing::fetch_fleet_observe_snapshot(&store, &record, &win).await;
+        match res {
+            Ok(snap) => {
+                let mut st = self.inner.lock().await;
+                if let Some(p) = st.profiles.iter_mut().find(|p| p.id == target_id)
+                    && let Some(hub) = p.paired_hub.as_mut()
+                {
+                    hub.fleet_observe_authorized = true;
+                }
+                let _ = st.store.write_json(PROFILES_FILE, &st.profiles);
+                Ok(snap)
+            }
+            Err(e) => {
+                let msg = e.to_string();
+                if msg.contains("forbidden") || msg.contains("403") {
+                    let mut st = self.inner.lock().await;
+                    if let Some(p) = st.profiles.iter_mut().find(|p| p.id == target_id)
+                        && let Some(hub) = p.paired_hub.as_mut()
+                    {
+                        hub.fleet_observe_authorized = false;
+                    }
+                    let _ = st.store.write_json(PROFILES_FILE, &st.profiles);
+                }
+                Err(e)
+            }
+        }
+    }
+
+    /// Invokes Hub's authoritative read-only Routing Explain trace under `fleet.observe` (`010-CMD`).
+    pub async fn fetch_fleet_routing_explain(
+        &self,
+        profile_id: Option<Uuid>,
+        target: String,
+        policy: Option<String>,
+    ) -> Result<serde_json::Value> {
+        let (store, record) = {
+            let st = self.inner.lock().await;
+            let entry = if let Some(pid) = profile_id {
+                st.profiles.iter().find(|p| p.id == pid)
+            } else {
+                st.profiles
+                    .iter()
+                    .find(|p| p.active && p.paired_hub.is_some())
+                    .or_else(|| st.profiles.iter().find(|p| p.paired_hub.is_some()))
+            };
+            let entry = entry.ok_or_else(|| {
+                anyhow!("no paired Hub profile found; pair with a Hub first")
+            })?;
+            let rec = entry
+                .paired_hub
+                .clone()
+                .ok_or_else(|| anyhow!("selected profile is not a Native Pairing Hub profile"))?;
+            (st.store.clone(), rec)
+        };
+        pairing::fetch_fleet_routing_explain(&store, &record, &target, policy).await
     }
 
     /// Injects an external MihomoConnectionsResponse (used for deterministic testing & preview).

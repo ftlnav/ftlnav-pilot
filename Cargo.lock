@@ -220,7 +220,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-pilot-core"
-version = "0.2.0-alpha.4"
+version = "0.2.0-alpha.5"
 dependencies = [
  "anyhow",
  "axum",
@@ -241,7 +241,7 @@ dependencies = [
 
 [[package]]
 name = "ftlnav-pilot-ffi"
-version = "0.2.0-alpha.4"
+version = "0.2.0-alpha.5"
 dependencies = [
  "anyhow",
  "ftlnav-pilot-core",
@@ -254,7 +254,7 @@ dependencies = [
 [[package]]
 name = "ftlnav-spec"
 version = "1.0.0"
-source = "git+https://github.com/ftlnav/ftlnav-spec?rev=720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877#720f5ff114e05e0efdd0d9fe5a8e7c32de0a1877"
+source = "git+https://github.com/ftlnav/ftlnav-spec?rev=8a6682bbd5ad04376f8460f972b78f43603bfc87#8a6682bbd5ad04376f8460f972b78f43603bfc87"
 dependencies = [
  "base64 0.22.1",
  "hex",
