@@ -3,10 +3,11 @@ resolver = "2"
 members = [
     "crates/pilot-core",
     "crates/pilot-ffi",
+    "crates/pilot-installer",
 ]
 
 [workspace.package]
-version = "0.2.0-alpha.5"
+version = "0.3.0-beta.1"
 edition = "2024"
 license = "GPL-3.0-only"
 repository = "https://github.com/ftlnav/ftlnav-pilot"

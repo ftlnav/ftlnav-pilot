@@ -131,6 +131,40 @@ enum FfiRequest {
         target: String,
         policy: Option<String>,
     },
+    FleetOperatePlan {
+        profile_id: Option<String>,
+        action: String,
+        resource_id: Option<String>,
+        #[serde(default)]
+        payload: Value,
+    },
+    FleetOperateCommit {
+        profile_id: Option<String>,
+        plan_id: String,
+        #[serde(default)]
+        confirm_high_risk: bool,
+        #[serde(default)]
+        biometric_attested: bool,
+    },
+    AddRuleOverride {
+        rule: String,
+    },
+    RemoveRuleOverride {
+        rule: String,
+    },
+    ExplainLocalRule {
+        target: String,
+    },
+    QueryLedger {
+        window: String,
+    },
+    ClearLedger,
+    RunLeakCheck,
+    CheckForUpdates,
+    SyncPilotPrefs {
+        direction: String,
+        profile_id: Option<String>,
+    },
 }
 
 fn c_string_from_json(value: Value) -> *mut c_char {
@@ -314,6 +348,63 @@ async fn dispatch(handle: &PilotFfiHandle, req: FfiRequest) -> Result<Value> {
                 .map(Uuid::parse_str)
                 .transpose()?;
             core.fetch_fleet_routing_explain(pid, target, policy).await
+        }
+        FfiRequest::FleetOperatePlan {
+            profile_id,
+            action,
+            resource_id,
+            payload,
+        } => {
+            let pid = profile_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Uuid::parse_str)
+                .transpose()?;
+            core.fleet_operate_plan(pid, action, resource_id, payload)
+                .await
+        }
+        FfiRequest::FleetOperateCommit {
+            profile_id,
+            plan_id,
+            confirm_high_risk,
+            biometric_attested,
+        } => {
+            let pid = profile_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Uuid::parse_str)
+                .transpose()?;
+            core.fleet_operate_commit(pid, plan_id, confirm_high_risk, biometric_attested)
+                .await
+        }
+        FfiRequest::AddRuleOverride { rule } => {
+            Ok(serde_json::to_value(core.add_rule_override(rule).await?)?)
+        }
+        FfiRequest::RemoveRuleOverride { rule } => {
+            Ok(serde_json::to_value(core.remove_rule_override(rule).await?)?)
+        }
+        FfiRequest::ExplainLocalRule { target } => {
+            Ok(serde_json::to_value(core.explain_local_rule(target).await)?)
+        }
+        FfiRequest::QueryLedger { window } => {
+            Ok(serde_json::to_value(core.query_ledger(&window).await)?)
+        }
+        FfiRequest::ClearLedger => {
+            core.clear_ledger().await;
+            Ok(json!({ "cleared": true }))
+        }
+        FfiRequest::RunLeakCheck => Ok(serde_json::to_value(core.run_leak_check().await)?),
+        FfiRequest::CheckForUpdates => Ok(serde_json::to_value(core.check_for_updates().await)?),
+        FfiRequest::SyncPilotPrefs {
+            direction,
+            profile_id,
+        } => {
+            let pid = profile_id
+                .as_deref()
+                .filter(|s| !s.is_empty())
+                .map(Uuid::parse_str)
+                .transpose()?;
+            core.sync_pilot_prefs(&direction, pid).await
         }
     }
 }

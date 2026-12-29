@@ -3,6 +3,8 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:ftlnav_pilot/main.dart';
 import 'package:ftlnav_pilot/models.dart';
 import 'package:ftlnav_pilot/pages/fleet_commander_page.dart';
+import 'package:ftlnav_pilot/pages/proxies_page.dart';
+import 'package:ftlnav_pilot/pages/secondary_pages.dart';
 import 'package:ftlnav_pilot/pilot_controller.dart';
 import 'package:ftlnav_pilot/widgets/geo_map_widget.dart';
 import 'package:ftlnav_pilot/widgets/sparkline_card.dart';
@@ -282,6 +284,143 @@ void main() {
     expect(find.textContaining('Mos Eisley Hub'), findsOneWidget);
     expect(find.textContaining('Bay 94 LAX'), findsOneWidget);
     expect(find.textContaining('github.com'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('009-I ProxiesPage search, region filter & URLTest active leaf exit render cleanly', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final ctrl = PilotController()
+      ..initializing = false
+      ..overview = _sampleOverview(skin: 'command-deck')
+      ..proxies = const [
+        ProxyNodeInfo(
+          name: 'AUTO',
+          proxyType: 'URLTest',
+          now: 'Tokyo Edge 01',
+          all: ['Tokyo Edge 01', 'LAX Bay 94'],
+          alive: true,
+          delayMs: 68,
+        ),
+        ProxyNodeInfo(
+          name: 'PROXY',
+          proxyType: 'Selector',
+          now: 'AUTO',
+          all: ['AUTO', 'Tokyo Edge 01', 'LAX Bay 94'],
+          alive: true,
+          delayMs: 68,
+        ),
+        ProxyNodeInfo(name: 'Tokyo Edge 01', proxyType: 'Hysteria2', all: [], alive: true, delayMs: 68),
+        ProxyNodeInfo(name: 'LAX Bay 94', proxyType: 'Vless', all: [], alive: true, delayMs: 145),
+      ];
+
+    final p = PilotPalette.resolve('command-deck', 'dark', Brightness.dark);
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: ProxiesPage(palette: p, ctrl: ctrl))),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Tokyo Edge 01'), findsWidgets);
+    expect(find.textContaining('LAX Bay 94'), findsWidgets);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('009-I ToolsPage renders 30d Ledger, Overrides, Leak Check & 009-PKG Updater tabs cleanly', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final ctrl = PilotController()
+      ..initializing = false
+      ..overview = _sampleOverview(skin: 'command-deck')
+      ..ledgerSummary = {
+        'window': 'today',
+        'total_upload_bytes': 1048576,
+        'total_download_bytes': 20971520,
+        'proxy_bytes': 18000000,
+        'direct_bytes': 4020096,
+        'top_processes': [
+          {'name': 'msedge.exe', 'upload_bytes': 512000, 'download_bytes': 12000000, 'total_bytes': 12512000},
+        ],
+        'top_nodes': [
+          {'name': 'Bay 94 LAX', 'upload_bytes': 800000, 'download_bytes': 17200000, 'total_bytes': 18000000},
+        ],
+        'top_hosts': [
+          {'name': 'github.com', 'upload_bytes': 200000, 'download_bytes': 8000000, 'total_bytes': 8200000},
+        ],
+        'hourly_series': [],
+      }
+      ..leakReport = {
+        'overall_status': 'pass',
+        'direct_ip': '198.51.100.10',
+        'proxy_ip': '203.0.113.42',
+        'checks': [
+          {'id': 'exit_masking', 'title': 'Exit IP Masking', 'status': 'pass', 'detail': 'Masked cleanly'},
+        ],
+      }
+      ..updateCheck = {
+        'current_version': '0.3.0-beta.1',
+        'latest_version': '0.3.0-beta.1',
+        'update_available': false,
+      };
+
+    final p = PilotPalette.resolve('command-deck', 'dark', Brightness.dark);
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: ToolsPage(palette: p, ctrl: ctrl))),
+    );
+    await tester.pumpAndSettle();
+
+    await tester.tap(find.textContaining('30 天流量账本'));
+    await tester.pumpAndSettle();
+    expect(find.text('msedge.exe'), findsOneWidget);
+    expect(find.text('Bay 94 LAX'), findsOneWidget);
+
+    await tester.tap(find.textContaining('规则覆写'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Exit IP Masking'), findsOneWidget);
+    expect(find.textContaining('已是最新版本'), findsOneWidget);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('010-CMD Level 2 FleetCommanderPage renders audited remote command panel when authorized', (tester) async {
+    tester.view.physicalSize = const Size(1280, 820);
+    tester.view.devicePixelRatio = 1.0;
+    addTearDown(tester.view.resetPhysicalSize);
+
+    final ctrl = PilotController()
+      ..initializing = false
+      ..overview = _sampleOverview(skin: 'flight-hud')
+      ..fleetSnapshot = {
+        'scope': 'hub_federated_proxy_only',
+        'read_only': false,
+        'excludes_client_direct': true,
+        'fleet_operate_authorized': true,
+        'fleet_operate_expires_at': '2027-01-05T00:00:00Z',
+        'fleet_operate_allowed_actions': ['subscription.edit', 'subscription.rotate_url', 'device.create'],
+        'hub': {'name': 'Mos Eisley Hub', 'product_version': '0.1.0-rc.21', 'health': 'ready', 'counts': {'subscriptions': 1}},
+        'diagnostics': {'active_grants': 1, 'rules_status': 'ready'},
+        'telemetry': {'upload_bps': 0, 'download_bps': 0, 'upload_bytes_24h': 0, 'download_bytes_24h': 0},
+        'outposts': [],
+        'endpoints': [],
+        'alerts': [],
+        'subscriptions': [
+          {'id': 'sub-1', 'user_name': 'Jerry', 'device_name': 'ZenBook Duo', 'status': 'active', 'policy': 'cn-whitelist-v1', 'routing_mode': 'client_selectable', 'effective_group_naming_preset': 'star_wars'},
+        ],
+        'devices': [
+          {'id': 'dev-1', 'name': 'ZenBook Duo', 'enabled': true},
+        ],
+      };
+
+    final p = PilotPalette.resolve('flight-hud', 'dark', Brightness.dark);
+    await tester.pumpWidget(
+      MaterialApp(home: Scaffold(body: FleetCommanderPage(palette: p, ctrl: ctrl))),
+    );
+    await tester.pumpAndSettle();
+
+    expect(find.textContaining('Level 2'), findsWidgets);
+    expect(find.textContaining('ZenBook Duo'), findsWidgets);
     expect(tester.takeException(), isNull);
   });
 }

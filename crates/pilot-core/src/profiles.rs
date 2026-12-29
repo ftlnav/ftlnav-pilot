@@ -187,6 +187,7 @@ pub fn inspect_mihomo_yaml(yaml_text: &str) -> Result<ParsedYamlSummary> {
 
 /// Synthesizes a safe Mihomo runtime configuration YAML from a profile YAML:
 /// - Injects `mixed-port`, `allow-lan`, `bind-address` (`*` when `allow_lan`, else `127.0.0.1`)
+/// - Prepends user `custom_rule_overrides` at highest priority in `rules:` (`009-I`)
 /// - Always keeps `external-controller: 127.0.0.1:<ctrl_port>` strictly loopback + CSPRNG `secret`
 /// - Computes which `(group_name, chosen_target)` selections should be re-applied immediately
 ///   after reload so user choices survive Hub hot-push preset renames!
@@ -201,6 +202,7 @@ pub fn synthesize_runtime_yaml(
     controller_secret: &str,
     routing_mode: &str,
     saved_slot_selections: &BTreeMap<String, String>,
+    custom_rule_overrides: &[String],
 ) -> Result<(String, Vec<(String, String)>)> {
     let mut doc: YamlValue = serde_yaml::from_str(profile_yaml).context("parse profile YAML")?;
     let map = doc
@@ -271,6 +273,26 @@ pub fn synthesize_runtime_yaml(
     }
     map.insert(YamlValue::String("tun".into()), YamlValue::Mapping(tun_map));
 
+    // Prepend user custom rule overrides at highest priority in `rules:` (`009-I`)
+    if !custom_rule_overrides.is_empty() {
+        let mut next_rules: Vec<YamlValue> = custom_rule_overrides
+            .iter()
+            .map(|r| r.trim())
+            .filter(|r| !r.is_empty() && !r.contains('\n') && !r.contains('\r'))
+            .map(|r| YamlValue::String(r.to_string()))
+            .collect();
+        if let Some(existing) = map
+            .get(YamlValue::String("rules".into()))
+            .and_then(YamlValue::as_sequence)
+        {
+            next_rules.extend(existing.iter().cloned());
+        }
+        map.insert(
+            YamlValue::String("rules".into()),
+            YamlValue::Sequence(next_rules),
+        );
+    }
+
     // Map new group names by logical slot to preserve user selections across preset changes.
     let mut slot_to_new_group: BTreeMap<&'static str, String> = BTreeMap::new();
     let mut group_options: Vec<(String, &'static str, Vec<String>)> = Vec::new();
@@ -312,6 +334,95 @@ pub fn synthesize_runtime_yaml(
 
     let rendered = serde_yaml::to_string(&doc)?;
     Ok((rendered, preserved_selections))
+}
+
+#[derive(Clone, Debug, Serialize, Deserialize)]
+pub struct LocalRuleMatch {
+    pub target: String,
+    pub matched_rule: String,
+    pub target_group: String,
+    pub source: String, // "custom_override" | "profile_rule" | "fallback"
+    pub evaluated_rules: usize,
+}
+
+/// Evaluates custom overrides + active profile rules locally for any domain/IP (`009-I`).
+pub fn explain_local_rule(
+    profile_yaml: Option<&str>,
+    custom_overrides: &[String],
+    target: &str,
+) -> LocalRuleMatch {
+    let needle = target.trim().to_ascii_lowercase();
+    let mut evaluated = 0usize;
+
+    let matches_rule = |rule_line: &str| -> Option<String> {
+        let parts: Vec<&str> = rule_line.split(',').map(str::trim).collect();
+        if parts.len() < 2 {
+            return None;
+        }
+        let kind = parts[0].to_ascii_uppercase();
+        if kind == "MATCH" {
+            return Some(parts[1].to_string());
+        }
+        if parts.len() < 3 {
+            return None;
+        }
+        let pat = parts[1].to_ascii_lowercase();
+        let action = parts[2].to_string();
+        let hit = match kind.as_str() {
+            "DOMAIN" => needle == pat,
+            "DOMAIN-SUFFIX" => needle == pat || needle.ends_with(&format!(".{pat}")),
+            "DOMAIN-KEYWORD" => !pat.is_empty() && needle.contains(&pat),
+            "IP-CIDR" | "IP-CIDR6" => pat.split('/').next().is_some_and(|ip| ip == needle),
+            _ => false,
+        };
+        if hit { Some(action) } else { None }
+    };
+
+    for r in custom_overrides {
+        let trimmed = r.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        evaluated += 1;
+        if let Some(group) = matches_rule(trimmed) {
+            return LocalRuleMatch {
+                target: target.trim().to_string(),
+                matched_rule: trimmed.to_string(),
+                target_group: group,
+                source: "custom_override".into(),
+                evaluated_rules: evaluated,
+            };
+        }
+    }
+
+    if let Some(yaml) = profile_yaml
+        && let Ok(doc) = serde_yaml::from_str::<YamlValue>(yaml)
+        && let Some(rules) = doc.get("rules").and_then(YamlValue::as_sequence)
+    {
+        for item in rules {
+            let Some(line) = item.as_str() else {
+                continue;
+            };
+            evaluated += 1;
+            if let Some(group) = matches_rule(line) {
+                return LocalRuleMatch {
+                    target: target.trim().to_string(),
+                    matched_rule: line.to_string(),
+                    target_group: group,
+                    source: "profile_rule".into(),
+                    evaluated_rules: evaluated,
+                };
+            }
+        }
+    }
+
+    LocalRuleMatch {
+        target: target.trim().to_string(),
+        matched_rule: "MATCH,FINAL".into(),
+        target_group: "FINAL".into(),
+        source: "fallback".into(),
+        evaluated_rules: evaluated,
+    }
 }
 
 /// Parses one or more direct proxy URIs (`hysteria2://`, `hy2://`, `vless://`) into a complete
@@ -536,9 +647,18 @@ rules:
             "secret123",
             "rule",
             &saved,
+            &["DOMAIN-SUFFIX,openai.com,DIRECT".to_string()],
         )
         .unwrap();
         assert!(rendered.contains("enable: false"));
+        assert!(rendered.contains("DOMAIN-SUFFIX,openai.com,DIRECT"));
+        let explained = explain_local_rule(
+            Some(star_wars_yaml),
+            &["DOMAIN-SUFFIX,openai.com,DIRECT".to_string()],
+            "api.openai.com",
+        );
+        assert_eq!(explained.source, "custom_override");
+        assert_eq!(explained.target_group, "DIRECT");
 
         let (tun_rendered, _) = synthesize_runtime_yaml(
             star_wars_yaml,
@@ -550,6 +670,7 @@ rules:
             "secret123",
             "rule",
             &saved,
+            &[],
         )
         .unwrap();
         assert!(tun_rendered.contains("auto-route: true"));
